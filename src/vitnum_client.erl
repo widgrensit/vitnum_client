@@ -18,12 +18,29 @@ Send AI events to a Vitnum server and get receipts back.
 
 A 503 or 429 that asks for a short wait, a 502, 504, timeout or lost
 connection is retried with the same body, so the same `event_id` is sent each
-time and the server never records the event twice. Retries stop at
+time and the server never records the event twice. `retry-after` counts
+only as whole seconds; any other form means one second. Retries stop at
 `deadline`. Anything else is returned as it is; redirects are not followed.
-When the server cannot be reached the error is `{unavailable, Reason}` or,
-for a transport failure, `{unavailable, Reason, Cause}`, with `Reason` one
-of the names every Vitnum client uses (`t:reason/0`) and `Cause` what httpc
-returned.
+An answer whose body is over 64 KiB is not read further and gives
+`{unavailable, malformed_receipt, Cause}`, whatever its status: httpc drops
+the status when it refuses a body by size. httpc limits neither the status
+line nor a body that has no length and no chunks and ends when the server
+closes, so those are bounded only by `timeout` until httpc does. Error codes
+and field names from the server are kept only when they are 1 to 64
+printable ASCII characters, and are `<<"unknown">>` otherwise.
+
+A 200 or 201 is a receipt only when its `event_id` is the one sent, its
+`event_hash` is 64 lowercase hex digits and any `stream` or `content_mode`
+is a short printable label; anything else is
+`{unavailable, malformed_receipt}`.
+
+When the event cannot be stored for now, the error is `{unavailable, Reason}`
+or, for a transport failure, `{unavailable, Reason, Cause}`, with `Reason`
+one of the names every Vitnum client uses (`t:reason/0`). `Cause` is the
+httpc error with any server bytes replaced by their size; from an `http`
+module of your own only its tag is kept, since it may hold the request. A
+TLS 1.3 server that refuses a client certificate shows as `connection`,
+since TLS 1.3 reports that only after the handshake.
 
 Give the key as `{env, Name}`: the client then keeps only the name and reads
 the variable for each send, so the key is not in any process state that a
@@ -31,9 +48,9 @@ crash report or `sys:get_status/1` prints.
 
 An event holds at most one of `payload` (a map, sent as it is) and
 `payload_hash` (64 lowercase hex digits); giving both raises `badarg`. With
-neither, only the fact that the event happened is recorded. Never put personal data in `event_id`,
-`kind`, `trace_id` or `parent_event_id`: they are hashed into the chain in
-the clear.
+neither, only the fact that the event happened is recorded. Never put
+personal data in `event_id`, `kind`, `trace_id` or `parent_event_id`: they
+are hashed into the chain in the clear.
 
 Requests go through the `vitnum_client` httpc profile, which the application
 starts, so the host application's httpc settings do not apply. List
@@ -63,6 +80,42 @@ starts, so the host application's httpc settings do not apply. List
 -define(JITTER, 250).
 -define(MIN_KEY, 32).
 -define(MAX_SAFE, 9007199254740991).
+-define(MAX_DEPTH, 1000).
+-define(LABELS, [{~"stream", stream}, {~"content_mode", content_mode}]).
+-define(CONTROL, {
+    ~"\\u0000",
+    ~"\\u0001",
+    ~"\\u0002",
+    ~"\\u0003",
+    ~"\\u0004",
+    ~"\\u0005",
+    ~"\\u0006",
+    ~"\\u0007",
+    ~"\\b",
+    ~"\\t",
+    ~"\\n",
+    ~"\\u000b",
+    ~"\\f",
+    ~"\\r",
+    ~"\\u000e",
+    ~"\\u000f",
+    ~"\\u0010",
+    ~"\\u0011",
+    ~"\\u0012",
+    ~"\\u0013",
+    ~"\\u0014",
+    ~"\\u0015",
+    ~"\\u0016",
+    ~"\\u0017",
+    ~"\\u0018",
+    ~"\\u0019",
+    ~"\\u001a",
+    ~"\\u001b",
+    ~"\\u001c",
+    ~"\\u001d",
+    ~"\\u001e",
+    ~"\\u001f"
+}).
 
 -type key() :: binary() | {env, string()}.
 
@@ -161,7 +214,7 @@ send(#{url := Url, key := Ref, deadline := Deadline} = Client, Event) ->
                 {"user-agent", user_agent()}
             ],
             Until = erlang:monotonic_time(millisecond) + Deadline,
-            attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1)
+            sent(attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1), Event)
     catch
         throw:{invalid_option, key} -> {error, {unavailable, key_unavailable}}
     end.
@@ -184,24 +237,34 @@ a copy of the content in any language.
 `Value` is what `json:decode/1` returns: maps with binary keys, lists, UTF-8
 binaries, numbers, `true`, `false` and `null`. An integer beyond 2^53 - 1,
 which JSON numbers cannot hold exactly, raises `badarg`, as does any other
-term.
+term, and so does nesting deeper than 1,000 levels. An integer and a float
+of the same value, such as `1` and `1.0`, give the same bytes. The work is
+linear in the size of `Value`; cap what you pass.
+
+Commitments made before 0.2.0 used a different encoding: check those with
+0.1.0's `vitnum_gakudan_audit:commitment_input/1`.
 """.
 -spec canonical(json:decode_value()) -> binary().
 canonical(Value) ->
-    iolist_to_binary(jcs(Value)).
+    iolist_to_binary(jcs(Value, 0)).
 
 -doc "`commitment/2` of `canonical/1` of `Value`.".
 -spec commitment_of(binary(), json:decode_value()) -> binary().
 commitment_of(Key, Value) ->
     commitment(Key, canonical(Value)).
 
-jcs(Map) when is_map(Map) ->
-    Pairs = lists:sort([{utf16(K), K, V} || K := V <- Map]),
-    [${, lists:join($,, [[string(K), $:, jcs(V)] || {_, K, V} <- Pairs]), $}];
-jcs(List) when is_list(List) ->
-    [$[, lists:join($,, [jcs(V) || V <- List]), $]];
+jcs(Map, Depth) when is_map(Map), Depth < ?MAX_DEPTH ->
+    Pairs = lists:keysort(1, [{utf16(K), K, V} || K := V <- Map]),
+    [${, lists:join($,, [[quoted(K), $:, jcs(V, Depth + 1)] || {_, K, V} <- Pairs]), $}];
+jcs(List, Depth) when is_list(List), Depth < ?MAX_DEPTH, length(List) >= 0 ->
+    [$[, lists:join($,, [jcs(V, Depth + 1) || V <- List]), $]];
+jcs(Value, _Depth) when is_map(Value); is_list(Value) ->
+    error(badarg);
+jcs(Value, _Depth) ->
+    jcs(Value).
+
 jcs(Bin) when is_binary(Bin) ->
-    string(Bin);
+    quoted(Bin);
 jcs(true) ->
     ~"true";
 jcs(false) ->
@@ -223,21 +286,25 @@ utf16(Key) when is_binary(Key) ->
 utf16(_) ->
     error(badarg).
 
-string(Bin) ->
+quoted(Bin) ->
     case unicode:characters_to_binary(Bin) of
-        Bin -> [$", [escape(C) || <<C>> <= Bin], $"];
+        Bin -> [$", escaped(Bin, 0, 0, Bin, <<>>), $"];
         _ -> error(badarg)
     end.
 
+%% Copies each run of bytes that need no escape as one sub-binary.
+escaped(<<C, Rest/binary>>, Start, Len, Bin, Acc) when C >= 16#20, C =/= $", C =/= $\\ ->
+    escaped(Rest, Start, Len + 1, Bin, Acc);
+escaped(<<C, Rest/binary>>, Start, Len, Bin, Acc) ->
+    Run = binary:part(Bin, Start, Len),
+    Escape = escape(C),
+    escaped(Rest, Start + Len + 1, 0, Bin, <<Acc/binary, Run/binary, Escape/binary>>);
+escaped(<<>>, Start, Len, Bin, Acc) ->
+    <<Acc/binary, (binary:part(Bin, Start, Len))/binary>>.
+
 escape($") -> ~"\\\"";
 escape($\\) -> ~"\\\x{5C}";
-escape($\b) -> ~"\\b";
-escape($\t) -> ~"\\t";
-escape($\n) -> ~"\\n";
-escape($\f) -> ~"\\f";
-escape($\r) -> ~"\\r";
-escape(C) when C < 16#20 -> [~"\\u00", binary:encode_hex(<<C>>, lowercase)];
-escape(C) -> C.
+escape(C) -> element(C + 1, ?CONTROL).
 
 %% ECMAScript Number::toString from the shortest round-trip digits: the value
 %% is 0.Digits * 10^Point.
@@ -259,35 +326,28 @@ number(F) ->
     layout(lists:reverse(lists:dropwhile(Zero, lists:reverse(Significant))), Point).
 
 layout(Digits, Point) ->
-    K = length(Digits),
-    if
-        K =< Point, Point =< 21 ->
-            Digits ++ lists:duplicate(Point - K, $0);
-        0 < Point, Point =< 21 ->
-            {Int, Frac} = lists:split(Point, Digits),
-            Int ++ "." ++ Frac;
-        -6 < Point, Point =< 0 ->
-            "0." ++ lists:duplicate(-Point, $0) ++ Digits;
-        true ->
-            [First | Rest] = Digits,
-            Mantissa =
-                case Rest of
-                    [] -> [First];
-                    _ -> [First, $. | Rest]
-                end,
-            Sign =
-                case Point - 1 < 0 of
-                    true -> "-";
-                    false -> "+"
-                end,
-            Mantissa ++ "e" ++ Sign ++ integer_to_list(abs(Point - 1))
-    end.
+    layout(Digits, length(Digits), Point).
+
+layout(Digits, K, Point) when K =< Point, Point =< 21 ->
+    Digits ++ lists:duplicate(Point - K, $0);
+layout(Digits, _K, Point) when 0 < Point, Point =< 21 ->
+    {Int, Frac} = lists:split(Point, Digits),
+    Int ++ "." ++ Frac;
+layout(Digits, _K, Point) when -6 < Point, Point =< 0 ->
+    "0." ++ lists:duplicate(-Point, $0) ++ Digits;
+layout([First], _K, Point) ->
+    [First | exponent(Point - 1)];
+layout([First | Rest], _K, Point) ->
+    [First, $. | Rest] ++ exponent(Point - 1).
+
+exponent(E) when E < 0 -> "e-" ++ integer_to_list(-E);
+exponent(E) -> "e+" ++ integer_to_list(E).
 
 attempt(Client, Url, Headers, Body, Until, N) ->
     #{attempts := Max, timeout := Timeout, http := Http, cacerts := CaCerts} = Client,
     Left = Until - erlang:monotonic_time(millisecond),
     Opts = #{timeout => max(1, min(Timeout, Left)), cacerts => CaCerts},
-    case answer(Http:post(Url, Headers, Body, Opts)) of
+    case injected(Http, answer(Http:post(Url, Headers, Body, Opts))) of
         {retry, Unavailable, Wait} ->
             case N < Max andalso erlang:monotonic_time(millisecond) + Wait < Until of
                 true ->
@@ -313,7 +373,10 @@ answer({ok, 400, _Headers, Body}) ->
         #{~"error" := ~"invalid_event", ~"field" := Field, ~"code" := Code} when
             is_binary(Field), is_binary(Code)
         ->
-            {error, {invalid_event, Field, Code}};
+            case label(Field) of
+                true -> {error, {invalid_event, Field, safe(Code)}};
+                false -> {error, {refused, 400, ~"unknown"}}
+            end;
         Other ->
             {error, {refused, 400, code(Other)}}
     end;
@@ -328,9 +391,29 @@ answer({ok, Status, _Headers, Body}) ->
     {error, {refused, Status, code(decoded(Body))}};
 answer({error, Cause}) ->
     case transport(Cause) of
-        {lasting, Reason} -> {error, {unavailable, Reason, Cause}};
-        Reason -> {retry, {unavailable, Reason, Cause}, 250 + jitter()}
+        {lasting, Reason} -> {error, {unavailable, Reason, cause(Cause)}};
+        Reason -> {retry, {unavailable, Reason, cause(Cause)}, 250 + jitter()}
     end.
+
+%% A receipt for another event, from a faulty server or a cache, is no proof
+%% that this event was stored.
+sent({ok, #{event_id := Id}} = Ok, #{event_id := Id}) -> Ok;
+sent({ok, _Other}, _Event) -> {error, {unavailable, malformed_receipt}};
+sent(Error, _Event) -> Error.
+
+%% A caller's own HTTP module may put the request, and so the key, in its
+%% errors: keep only the tag.
+injected(vitnum_client_httpc, Result) ->
+    Result;
+injected(_Http, {error, {unavailable, Reason, Cause}}) ->
+    {error, {unavailable, Reason, tag(Cause)}};
+injected(_Http, {retry, {unavailable, Reason, Cause}, Wait}) ->
+    {retry, {unavailable, Reason, tag(Cause)}, Wait};
+injected(_Http, Result) ->
+    Result.
+
+tag({Tag, _Detail}) -> Tag;
+tag(Cause) -> Cause.
 
 status(429) -> status_429;
 status(502) -> status_502;
@@ -340,10 +423,25 @@ status(504) -> status_504.
 transport(profile_not_started) -> {lasting, config};
 transport(cacerts_unavailable) -> {lasting, config};
 transport({unexpected_response, _}) -> {lasting, connection};
+transport({could_not_parse_as_http, _}) -> {lasting, connection};
+transport(body_too_big) -> {lasting, malformed_receipt};
+transport({body_too_long, _}) -> {lasting, malformed_receipt};
 transport({failed_connect, [_, {_, _, {tls_alert, _}}]}) -> {lasting, tls};
 transport({failed_connect, [_, {_, _, timeout}]}) -> timeout;
 transport(timeout) -> timeout;
 transport(_) -> connection.
+
+%% Keeps the server's bytes out of the error, which callers may log.
+cause({could_not_parse_as_http, Data}) when is_binary(Data) ->
+    {could_not_parse_as_http, byte_size(Data)};
+cause(Cause) when is_atom(Cause) ->
+    Cause;
+cause({failed_connect, _} = Cause) ->
+    Cause;
+cause({Tag, Detail}) when is_atom(Tag) ->
+    {Tag, erlang:external_size(Detail)};
+cause(_Cause) ->
+    unknown.
 
 user_agent() ->
     case application:get_key(vitnum_client, vsn) of
@@ -355,20 +453,24 @@ jitter() ->
     rand:uniform(?JITTER).
 
 receipt(#{~"event_id" := Id, ~"sequence_num" := Seq, ~"event_hash" := Hash} = Body) when
-    is_binary(Id), is_integer(Seq), Seq >= 0, is_binary(Hash)
+    is_binary(Id), is_integer(Seq), Seq >= 0, byte_size(Hash) =:= 64
 ->
-    Labels = labels(Body),
-    {ok, Labels#{event_id => Id, sequence_num => Seq, event_hash => Hash}};
+    Found = [{Key, maps:get(Name, Body, null)} || {Name, Key} <- ?LABELS],
+    case hex(Hash) andalso lists:all(fun({_, V}) -> V =:= null orelse label(V) end, Found) of
+        true ->
+            Labels = #{Key => V || {Key, V} <- Found, V =/= null},
+            {ok, Labels#{event_id => Id, sequence_num => Seq, event_hash => Hash}};
+        false ->
+            {error, {unavailable, malformed_receipt}}
+    end;
 receipt(_Other) ->
     {error, {unavailable, malformed_receipt}}.
 
-labels(Body) ->
-    #{
-        Key => V
-     || {Name, Key} <- [{~"stream", stream}, {~"content_mode", content_mode}],
-        V <- [maps:get(Name, Body, undefined)],
-        is_binary(V)
-    }.
+hex(Hash) ->
+    lists:all(
+        fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,
+        binary_to_list(Hash)
+    ).
 
 decoded(Body) ->
     try json:decode(Body) of
@@ -378,21 +480,45 @@ decoded(Body) ->
         error:_ -> #{}
     end.
 
-code(#{~"error" := Code}) when is_binary(Code) -> Code;
+code(#{~"error" := Code}) when is_binary(Code) -> safe(Code);
 code(_) -> ~"unknown".
+
+safe(Code) ->
+    case label(Code) of
+        true -> Code;
+        false -> ~"unknown"
+    end.
+
+%% Text from the server reaches callers' logs, so only short printable labels.
+label(Text) when is_binary(Text), byte_size(Text) >= 1, byte_size(Text) =< 64 ->
+    lists:all(fun(C) -> C >= 33 andalso C =< 126 end, binary_to_list(Text));
+label(_) ->
+    false.
 
 -doc false.
 -spec wait([{string(), string()}]) -> non_neg_integer().
 wait(Headers) ->
     case [Value || {"retry-after", Value} <- Headers] of
         [Value | _] ->
-            case string:to_integer(Value) of
-                {Seconds, _} when is_integer(Seconds), Seconds >= 0 -> Seconds * 1000;
-                _ -> 1000
-            end;
+            seconds(spaceless(Value));
         [] ->
             1000
     end.
+
+seconds([C | _] = Text) when C >= $0, C =< $9 -> seconds(Text, 0);
+seconds(_Text) -> 1000.
+
+seconds([C | Rest], Sum) when C >= $0, C =< $9 ->
+    seconds(Rest, Sum * 10 + C - $0);
+seconds(Rest, Sum) ->
+    case spaceless(Rest) of
+        [] -> Sum * 1000;
+        _ -> 1000
+    end.
+
+-spec spaceless(string()) -> string().
+spaceless([$\s | Rest]) -> spaceless(Rest);
+spaceless(Text) -> Text.
 
 body(#{payload := _, payload_hash := _}) ->
     error(badarg);

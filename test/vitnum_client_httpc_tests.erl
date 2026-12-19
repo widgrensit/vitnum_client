@@ -31,7 +31,8 @@ serve(Listen, Parent) ->
     {ok, Socket} = gen_tcp:accept(Listen),
     Request = read(Socket, <<>>),
     Parent ! {request, Request},
-    Body = ~"{\"event_id\":\"e1\",\"sequence_num\":3,\"event_hash\":\"ab\"}",
+    Body =
+        ~"{\"event_id\":\"e1\",\"sequence_num\":3,\"event_hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}",
     ok = gen_tcp:send(Socket, [
         "HTTP/1.1 201 Created\r\nretry-after: 7\r\ncontent-type: application/json\r\ncontent-length: ",
         integer_to_list(byte_size(Body)),
@@ -300,3 +301,106 @@ a_short_503_is_retried_by_the_client_only_test() ->
     ?assertEqual(2, hits(0)),
     exit(Server, kill),
     gen_tcp:close(Listen).
+
+an_oversized_answer_is_not_read_or_retried_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Self = self(),
+    Server = spawn_link(fun() -> large(Listen, Self, 2, length) end),
+    Url = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+    {ok, Client} = vitnum_client:new(#{url => Url, key => ?KEY}),
+    Event = #{
+        event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
+    },
+    ?assertMatch(
+        {error, {unavailable, malformed_receipt, body_too_big}}, vitnum_client:send(Client, Event)
+    ),
+    served(Server, Listen).
+
+a_chunked_oversized_answer_is_cut_off_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Self = self(),
+    Server = spawn_link(fun() -> large(Listen, Self, 2, chunked) end),
+    Url = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+    {ok, Client} = vitnum_client:new(#{url => Url, key => ?KEY}),
+    Event = #{
+        event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
+    },
+    ?assertMatch(
+        {error, {unavailable, malformed_receipt, {body_too_long, _}}},
+        vitnum_client:send(Client, Event)
+    ),
+    served(Server, Listen).
+
+served(Server, Listen) ->
+    receive
+        {served, 1} -> ok
+    after 5000 -> error(not_served)
+    end,
+    receive
+        {served, 2} -> error(retried)
+    after 300 -> ok
+    end,
+    unlink(Server),
+    exit(Server, kill),
+    gen_tcp:close(Listen).
+
+large(_Listen, _Parent, 0, _Framing) ->
+    ok;
+large(Listen, Parent, Left, Framing) ->
+    {ok, Socket} = gen_tcp:accept(Listen),
+    _ = read(Socket, <<>>),
+    _ = gen_tcp:send(Socket, oversized(Framing)),
+    Parent ! {served, 3 - Left},
+    gen_tcp:close(Socket),
+    large(Listen, Parent, Left - 1, Framing).
+
+oversized(length) ->
+    [
+        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n",
+        "connection: close\r\n\r\n",
+        binary:copy(~" ", 1000000)
+    ];
+oversized(chunked) ->
+    Chunk = binary:copy(~" ", 100000),
+    [
+        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n",
+        "connection: close\r\n\r\n",
+        [["186A0\r\n", Chunk, "\r\n"] || _ <- lists:seq(1, 10)],
+        "0\r\n\r\n"
+    ].
+
+an_answer_of_exactly_64_kib_is_read_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Server = spawn_link(fun() -> sized(Listen, [65536, 65537]) end),
+    Url = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+    {ok, Client} = vitnum_client:new(#{url => Url, key => ?KEY}),
+    Event = #{
+        event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
+    },
+    ?assertEqual({error, {unavailable, malformed_receipt}}, vitnum_client:send(Client, Event)),
+    ?assertEqual(
+        {error, {unavailable, malformed_receipt, body_too_big}}, vitnum_client:send(Client, Event)
+    ),
+    unlink(Server),
+    exit(Server, kill),
+    gen_tcp:close(Listen).
+
+sized(_Listen, []) ->
+    ok;
+sized(Listen, [Len | Rest]) ->
+    {ok, Socket} = gen_tcp:accept(Listen),
+    _ = read(Socket, <<>>),
+    _ = gen_tcp:send(Socket, [
+        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: ",
+        integer_to_list(Len),
+        "\r\nconnection: close\r\n\r\n",
+        binary:copy(~" ", Len)
+    ]),
+    gen_tcp:close(Socket),
+    sized(Listen, Rest).

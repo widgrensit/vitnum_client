@@ -4,7 +4,7 @@
 -define(KEY, ~"vtn_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG").
 -define(FAKE, vitnum_client_fake_http).
 -define(RECEIPT,
-    ~"{\"event_id\":\"e1\",\"sequence_num\":7,\"event_hash\":\"ab\",\"stream\":\"main\",\"content_mode\":\"hashed\"}"
+    ~"{\"event_id\":\"e1\",\"sequence_num\":7,\"event_hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"stream\":\"main\",\"content_mode\":\"hashed\"}"
 ).
 
 client() ->
@@ -154,7 +154,7 @@ a_stored_event_returns_its_receipt_test() ->
         {ok, #{
             event_id => ~"e1",
             sequence_num => 7,
-            event_hash => ~"ab",
+            event_hash => ~"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             stream => ~"main",
             content_mode => ~"hashed"
         }},
@@ -308,7 +308,7 @@ answers_that_are_retried_test_() ->
                 vitnum_client:answer({error, cacerts_unavailable})
             ),
             ?_assertEqual(
-                {error, {unavailable, connection, {unexpected_response, x}}},
+                {error, {unavailable, connection, {unexpected_response, 4}}},
                 vitnum_client:answer({error, {unexpected_response, x}})
             ),
             ?_assertMatch(
@@ -368,11 +368,21 @@ a_retry_waits_test() ->
     ?assert(erlang:monotonic_time(millisecond) - T0 >= 900).
 
 a_negative_sequence_is_not_a_receipt_test() ->
-    ?FAKE:script([{ok, 201, [], ~"{\"event_id\":\"e\",\"sequence_num\":-1,\"event_hash\":\"a\"}"}]),
+    ?FAKE:script([
+        {ok, 201, [],
+            ~"{\"event_id\":\"e1\",\"sequence_num\":-1,\"event_hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}"}
+    ]),
     ?assertEqual({error, {unavailable, malformed_receipt}}, vitnum_client:send(client(), event())),
-    ?FAKE:script([{ok, 201, [], ~"{\"event_id\":\"e\",\"sequence_num\":0,\"event_hash\":\"a\"}"}]),
+    ?FAKE:script([
+        {ok, 201, [],
+            ~"{\"event_id\":\"e1\",\"sequence_num\":0,\"event_hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}"}
+    ]),
     ?assertEqual(
-        {ok, #{event_id => ~"e", sequence_num => 0, event_hash => ~"a"}},
+        {ok, #{
+            event_id => ~"e1",
+            sequence_num => 0,
+            event_hash => ~"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }},
         vitnum_client:send(client(), event())
     ).
 
@@ -444,7 +454,8 @@ canonical_refuses_what_json_cannot_hold_test_() ->
         #{key => 1},
         undefined,
         {1, 2},
-        self()
+        self(),
+        erlang:apply(erlang, '++', [[1], 2])
     ],
     [?_assertError(badarg, erlang:apply(vitnum_client, canonical, [Value])) || Value <- Refused].
 
@@ -472,8 +483,211 @@ payload_and_payload_hash_together_are_refused_test() ->
     ?assertError(badarg, vitnum_client:send(client(), (event())#{payload => #{}})),
     ?assertEqual([], ?FAKE:sent()).
 
-the_user_agent_names_the_client_test() ->
+the_user_agent_carries_the_version_test() ->
+    _ = application:load(vitnum_client),
+    Vsn =
+        case application:get_key(vitnum_client, vsn) of
+            {ok, V} when is_list(V) -> V
+        end,
     ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
     {ok, _} = vitnum_client:send(client(), event()),
     [{_Url, Headers, _Body, _Opts}] = ?FAKE:sent(),
-    ?assertMatch({"user-agent", "vitnum-erlang" ++ _}, lists:keyfind("user-agent", 1, Headers)).
+    ?assertEqual({"user-agent", "vitnum-erlang/" ++ Vsn}, lists:keyfind("user-agent", 1, Headers)).
+
+every_control_character_is_escaped_in_lowercase_test_() ->
+    Short = #{8 => ~"\\b", 9 => ~"\\t", 10 => ~"\\n", 12 => ~"\\f", 13 => ~"\\r"},
+    [
+        ?_assertEqual(
+            <<
+                $",
+                (maps:get(C, Short, <<"\\u00", (binary:encode_hex(<<C>>, lowercase))/binary>>))/binary,
+                $"
+            >>,
+            vitnum_client:canonical(<<C>>)
+        )
+     || C <- lists:seq(0, 31)
+    ].
+
+escapes_between_runs_keep_the_runs_test() ->
+    ?assertEqual(
+        <<"\"ab\\\"cd\\u0001\\\\ef\"">>,
+        vitnum_client:canonical(<<"ab\"cd", 1, "\\ef">>)
+    ).
+
+long_strings_are_canonical_in_linear_time_test_() ->
+    {timeout, 60, fun() ->
+        Ascii = binary:copy(~"a", 10_000_000),
+        Control = binary:copy(<<1>>, 1_000_000),
+        T0 = erlang:monotonic_time(microsecond),
+        Out = vitnum_client:canonical(Ascii),
+        T1 = erlang:monotonic_time(microsecond),
+        _ = vitnum_client:canonical(Control),
+        T2 = erlang:monotonic_time(microsecond),
+        ?assertEqual(10_000_002, byte_size(Out)),
+        ?assert(T1 - T0 < 1_000_000),
+        ?assert(T2 - T1 < 2_000_000)
+    end}.
+
+an_unparsable_answer_is_not_retried_and_keeps_its_bytes_out_test() ->
+    ?assertEqual(
+        {error, {unavailable, connection, {could_not_parse_as_http, 4}}},
+        vitnum_client:answer({error, {could_not_parse_as_http, ~"junk"}})
+    ).
+
+retry_after_is_whole_seconds_only_test_() ->
+    Wait = fun(Value) -> vitnum_client:wait([{"retry-after", Value}]) end,
+    [
+        ?_assertEqual(1000, Wait("1")),
+        ?_assertEqual(2000, Wait(" 2 ")),
+        ?_assertEqual(0, Wait("0")),
+        ?_assertEqual(1000, Wait("+2")),
+        ?_assertEqual(1000, Wait("-0")),
+        ?_assertEqual(1000, Wait("1.5")),
+        ?_assertEqual(1000, Wait("")),
+        ?_assertEqual(1000, Wait("Fri, 19 Dec 2026 10:00:00 GMT"))
+    ].
+
+server_text_is_kept_only_as_a_short_label_test_() ->
+    Long = binary:copy(~"x", 65),
+    Answer = fun(Map) ->
+        vitnum_client:answer({ok, 400, [], iolist_to_binary(json:encode(Map))})
+    end,
+    [
+        ?_assertEqual(
+            {error, {invalid_event, ~"kind", ~"unknown"}},
+            Answer(#{~"error" => ~"invalid_event", ~"field" => ~"kind", ~"code" => ~"bad\ncode"})
+        ),
+        ?_assertEqual(
+            {error, {refused, 400, ~"unknown"}},
+            Answer(#{~"error" => ~"invalid_event", ~"field" => Long, ~"code" => ~"c"})
+        ),
+        ?_assertEqual(
+            {error, {invalid_event, binary:copy(~"x", 64), ~"c"}},
+            Answer(#{
+                ~"error" => ~"invalid_event", ~"field" => binary:copy(~"x", 64), ~"code" => ~"c"
+            })
+        ),
+        ?_assertEqual(
+            {error, {refused, 418, ~"unknown"}},
+            vitnum_client:answer({ok, 418, [], ~"{\"error\":\"\"}"})
+        ),
+        ?_assertEqual(
+            {error, {refused, 418, ~"unknown"}},
+            vitnum_client:answer({ok, 418, [], ~"{\"error\":\"tea pot\"}"})
+        )
+    ].
+
+nesting_is_limited_to_a_thousand_levels_test_() ->
+    [
+        ?_assertEqual(
+            binary:copy(~"[", 1000), binary:part(vitnum_client:canonical(nest(1000)), 0, 1000)
+        ),
+        ?_assertError(badarg, vitnum_client:canonical(nest(1001)))
+    ].
+
+nest(1) -> [];
+nest(Levels) -> [nest(Levels - 1)].
+
+nesting_counts_arrays_and_objects_not_the_value_inside_test_() ->
+    [
+        ?_assertEqual(
+            <<(binary:copy(~"[", 1000))/binary, "1", (binary:copy(~"]", 1000))/binary>>,
+            vitnum_client:canonical(arrays(1000, 1))
+        ),
+        ?_assertError(badarg, vitnum_client:canonical(arrays(1001, 1))),
+        ?_assertEqual(
+            <<(binary:copy(~"{\"a\":", 1000))/binary, "1", (binary:copy(~"}", 1000))/binary>>,
+            vitnum_client:canonical(objects(1000, 1))
+        ),
+        ?_assertError(badarg, vitnum_client:canonical(objects(1001, 1)))
+    ].
+
+arrays(0, Leaf) -> Leaf;
+arrays(Levels, Leaf) -> [arrays(Levels - 1, Leaf)].
+
+objects(0, Leaf) -> Leaf;
+objects(Levels, Leaf) -> #{~"a" => objects(Levels - 1, Leaf)}.
+
+labels_are_printable_ascii_from_bang_to_tilde_test_() ->
+    Answer = fun(Code) ->
+        vitnum_client:answer({ok, 418, [], iolist_to_binary(json:encode(#{~"error" => Code}))})
+    end,
+    [
+        ?_assertEqual({error, {refused, 418, ~"!~"}}, Answer(~"!~")),
+        ?_assertEqual({error, {refused, 418, ~"unknown"}}, Answer(<<"a", 127>>)),
+        ?_assertEqual({error, {refused, 418, ~"unknown"}}, Answer(~" a"))
+    ].
+
+a_receipt_must_be_for_the_event_sent_test_() ->
+    Receipt = fun(Fields) ->
+        Base = #{
+            ~"event_id" => ~"e1",
+            ~"sequence_num" => 7,
+            ~"event_hash" => ~"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        ?FAKE:script([{ok, 201, [], iolist_to_binary(json:encode(maps:merge(Base, Fields)))}]),
+        vitnum_client:send(client(), event())
+    end,
+    Malformed = {error, {unavailable, malformed_receipt}},
+    [
+        ?_assertEqual(Malformed, Receipt(#{~"event_id" => ~"e2"})),
+        ?_assertEqual(
+            Malformed,
+            Receipt(#{
+                ~"event_hash" => string:uppercase(
+                    ~"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                )
+            })
+        ),
+        ?_assertEqual(Malformed, Receipt(#{~"event_hash" => binary:copy(~"a", 63)})),
+        ?_assertEqual(Malformed, Receipt(#{~"event_hash" => binary:copy(~"a", 65)})),
+        ?_assertEqual(Malformed, Receipt(#{~"stream" => <<"ma", 10, "in">>})),
+        ?_assertEqual(Malformed, Receipt(#{~"content_mode" => binary:copy(~"x", 65)})),
+        ?_assertEqual(Malformed, Receipt(#{~"stream" => 1})),
+        ?_assertMatch(
+            {ok, #{content_mode := _}}, Receipt(#{~"content_mode" => binary:copy(~"x", 64)})
+        ),
+        ?_assertEqual(
+            {ok, #{
+                event_id => ~"e1",
+                sequence_num => 7,
+                event_hash => ~"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            }},
+            Receipt(#{~"stream" => null})
+        )
+    ].
+
+server_bytes_in_a_transport_error_become_a_size_test_() ->
+    Version = lists:duplicate(100000, $x),
+    [
+        ?_assertMatch(
+            {retry, {unavailable, connection, {invalid_version, Size}}, _} when is_integer(Size),
+            vitnum_client:answer({error, {invalid_version, Version}})
+        ),
+        ?_assertMatch(
+            {retry, {unavailable, connection, unknown}, _},
+            vitnum_client:answer({error, Version})
+        ),
+        ?_assertMatch(
+            {error, {unavailable, tls, {failed_connect, _}}},
+            vitnum_client:answer(
+                {error,
+                    {failed_connect, [
+                        {to_address, {"v.example", 443}}, {inet, [inet], {tls_alert, x}}
+                    ]}}
+            )
+        )
+    ].
+
+an_injected_http_module_keeps_only_the_error_tag_test() ->
+    Secret = {headers, [{"authorization", "Bearer " ++ binary_to_list(?KEY)}]},
+    ?FAKE:script([
+        {error, {econnreset, Secret}}, {error, {econnreset, Secret}}, {error, {econnreset, Secret}}
+    ]),
+    ?assertEqual(
+        {error, {unavailable, connection, econnreset}}, vitnum_client:send(client(), event())
+    ),
+    ?FAKE:script([{error, "Bearer " ++ binary_to_list(?KEY)} || _ <- lists:seq(1, 3)]),
+    ?assertEqual(
+        {error, {unavailable, connection, unknown}}, vitnum_client:send(client(), event())
+    ).
