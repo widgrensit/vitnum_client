@@ -520,3 +520,57 @@ an_unparsable_answer_is_not_retried_and_keeps_its_bytes_out_test() ->
         {error, {unavailable, connection, {could_not_parse_as_http, 4}}},
         vitnum_client:answer({error, {could_not_parse_as_http, ~"junk"}})
     ).
+
+retry_after_is_whole_seconds_only_test_() ->
+    Wait = fun(Value) -> vitnum_client:wait([{"retry-after", Value}]) end,
+    [
+        ?_assertEqual(1000, Wait("1")),
+        ?_assertEqual(2000, Wait(" 2 ")),
+        ?_assertEqual(0, Wait("0")),
+        ?_assertEqual(1000, Wait("+2")),
+        ?_assertEqual(1000, Wait("-0")),
+        ?_assertEqual(1000, Wait("1.5")),
+        ?_assertEqual(1000, Wait("")),
+        ?_assertEqual(1000, Wait("Fri, 19 Dec 2026 10:00:00 GMT"))
+    ].
+
+server_text_is_kept_only_as_a_short_label_test_() ->
+    Long = binary:copy(~"x", 65),
+    Answer = fun(Map) ->
+        vitnum_client:answer({ok, 400, [], iolist_to_binary(json:encode(Map))})
+    end,
+    [
+        ?_assertEqual(
+            {error, {invalid_event, ~"kind", ~"unknown"}},
+            Answer(#{~"error" => ~"invalid_event", ~"field" => ~"kind", ~"code" => ~"bad\ncode"})
+        ),
+        ?_assertEqual(
+            {error, {refused, 400, ~"unknown"}},
+            Answer(#{~"error" => ~"invalid_event", ~"field" => Long, ~"code" => ~"c"})
+        ),
+        ?_assertEqual(
+            {error, {invalid_event, binary:copy(~"x", 64), ~"c"}},
+            Answer(#{
+                ~"error" => ~"invalid_event", ~"field" => binary:copy(~"x", 64), ~"code" => ~"c"
+            })
+        ),
+        ?_assertEqual(
+            {error, {refused, 418, ~"unknown"}},
+            vitnum_client:answer({ok, 418, [], ~"{\"error\":\"\"}"})
+        ),
+        ?_assertEqual(
+            {error, {refused, 418, ~"unknown"}},
+            vitnum_client:answer({ok, 418, [], ~"{\"error\":\"tea pot\"}"})
+        )
+    ].
+
+nesting_is_limited_to_a_thousand_levels_test_() ->
+    [
+        ?_assertEqual(
+            binary:copy(~"[", 1000), binary:part(vitnum_client:canonical(nest(1000)), 0, 1000)
+        ),
+        ?_assertError(badarg, vitnum_client:canonical(nest(1001)))
+    ].
+
+nest(1) -> [];
+nest(Levels) -> [nest(Levels - 1)].

@@ -300,3 +300,43 @@ a_short_503_is_retried_by_the_client_only_test() ->
     ?assertEqual(2, hits(0)),
     exit(Server, kill),
     gen_tcp:close(Listen).
+
+an_oversized_answer_is_not_read_or_retried_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Self = self(),
+    Server = spawn_link(fun() -> large(Listen, Self, 2) end),
+    Url = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+    {ok, Client} = vitnum_client:new(#{url => Url, key => ?KEY}),
+    Event = #{
+        event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
+    },
+    ?assertMatch(
+        {error, {unavailable, malformed_receipt, body_too_big}}, vitnum_client:send(Client, Event)
+    ),
+    receive
+        {served, 1} -> ok
+    after 5000 -> error(not_served)
+    end,
+    receive
+        {served, 2} -> error(retried)
+    after 300 -> ok
+    end,
+    unlink(Server),
+    exit(Server, kill),
+    gen_tcp:close(Listen).
+
+large(_Listen, _Parent, 0) ->
+    ok;
+large(Listen, Parent, Left) ->
+    {ok, Socket} = gen_tcp:accept(Listen),
+    _ = read(Socket, <<>>),
+    ok = gen_tcp:send(Socket, [
+        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n",
+        "connection: close\r\n\r\n",
+        binary:copy(~" ", 1000000)
+    ]),
+    Parent ! {served, 3 - Left},
+    gen_tcp:close(Socket),
+    large(Listen, Parent, Left - 1).

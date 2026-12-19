@@ -18,8 +18,13 @@ Send AI events to a Vitnum server and get receipts back.
 
 A 503 or 429 that asks for a short wait, a 502, 504, timeout or lost
 connection is retried with the same body, so the same `event_id` is sent each
-time and the server never records the event twice. Retries stop at
+time and the server never records the event twice. `retry-after` counts
+only as whole seconds; any other form means one second. Retries stop at
 `deadline`. Anything else is returned as it is; redirects are not followed.
+An answer whose body is over 64 KiB is not read and gives
+`{unavailable, malformed_receipt, body_too_big}`. Error codes and field
+names from the server are kept only when they are 1 to 64 printable ASCII
+characters, and are `<<"unknown">>` otherwise.
 When the event cannot be stored for now, the error is `{unavailable, Reason}`
 or, for a transport failure, `{unavailable, Reason, Cause}`, with `Reason`
 one of the names every Vitnum client uses (`t:reason/0`) and `Cause` the
@@ -64,6 +69,7 @@ starts, so the host application's httpc settings do not apply. List
 -define(JITTER, 250).
 -define(MIN_KEY, 32).
 -define(MAX_SAFE, 9007199254740991).
+-define(MAX_DEPTH, 1000).
 -define(CONTROL, {
     ~"\\u0000",
     ~"\\u0001",
@@ -219,26 +225,32 @@ a copy of the content in any language.
 `Value` is what `json:decode/1` returns: maps with binary keys, lists, UTF-8
 binaries, numbers, `true`, `false` and `null`. An integer beyond 2^53 - 1,
 which JSON numbers cannot hold exactly, raises `badarg`, as does any other
-term. An integer and a float of the same value, such as `1` and `1.0`, give
-the same bytes. The work is linear in the size of `Value`; cap what you pass.
+term, and so does nesting deeper than 1,000 levels. An integer and a float
+of the same value, such as `1` and `1.0`, give the same bytes. The work is
+linear in the size of `Value`; cap what you pass.
 
 Commitments made before 0.2.0 used a different encoding: check those with
 0.1.0's `vitnum_gakudan_audit:commitment_input/1`.
 """.
 -spec canonical(json:decode_value()) -> binary().
 canonical(Value) ->
-    iolist_to_binary(jcs(Value)).
+    iolist_to_binary(jcs(Value, 0)).
 
 -doc "`commitment/2` of `canonical/1` of `Value`.".
 -spec commitment_of(binary(), json:decode_value()) -> binary().
 commitment_of(Key, Value) ->
     commitment(Key, canonical(Value)).
 
-jcs(Map) when is_map(Map) ->
+jcs(_Value, Depth) when Depth >= ?MAX_DEPTH ->
+    error(badarg);
+jcs(Map, Depth) when is_map(Map) ->
     Pairs = lists:keysort(1, [{utf16(K), K, V} || K := V <- Map]),
-    [${, lists:join($,, [[quoted(K), $:, jcs(V)] || {_, K, V} <- Pairs]), $}];
-jcs(List) when is_list(List), length(List) >= 0 ->
-    [$[, lists:join($,, [jcs(V) || V <- List]), $]];
+    [${, lists:join($,, [[quoted(K), $:, jcs(V, Depth + 1)] || {_, K, V} <- Pairs]), $}];
+jcs(List, Depth) when is_list(List), length(List) >= 0 ->
+    [$[, lists:join($,, [jcs(V, Depth + 1) || V <- List]), $]];
+jcs(Value, _Depth) ->
+    jcs(Value).
+
 jcs(Bin) when is_binary(Bin) ->
     quoted(Bin);
 jcs(true) ->
@@ -354,7 +366,10 @@ answer({ok, 400, _Headers, Body}) ->
         #{~"error" := ~"invalid_event", ~"field" := Field, ~"code" := Code} when
             is_binary(Field), is_binary(Code)
         ->
-            {error, {invalid_event, Field, Code}};
+            case label(Field) of
+                true -> {error, {invalid_event, Field, safe(Code)}};
+                false -> {error, {refused, 400, ~"unknown"}}
+            end;
         Other ->
             {error, {refused, 400, code(Other)}}
     end;
@@ -382,6 +397,7 @@ transport(profile_not_started) -> {lasting, config};
 transport(cacerts_unavailable) -> {lasting, config};
 transport({unexpected_response, _}) -> {lasting, connection};
 transport({could_not_parse_as_http, _}) -> {lasting, connection};
+transport(body_too_big) -> {lasting, malformed_receipt};
 transport({failed_connect, [_, {_, _, {tls_alert, _}}]}) -> {lasting, tls};
 transport({failed_connect, [_, {_, _, timeout}]}) -> timeout;
 transport(timeout) -> timeout;
@@ -426,21 +442,46 @@ decoded(Body) ->
         error:_ -> #{}
     end.
 
-code(#{~"error" := Code}) when is_binary(Code) -> Code;
+code(#{~"error" := Code}) when is_binary(Code) -> safe(Code);
 code(_) -> ~"unknown".
+
+safe(Code) ->
+    case label(Code) of
+        true -> Code;
+        false -> ~"unknown"
+    end.
+
+%% Text from the server reaches callers' logs, so only short printable labels.
+label(Text) when is_binary(Text), byte_size(Text) >= 1, byte_size(Text) =< 64 ->
+    lists:all(fun(C) -> C >= 33 andalso C =< 126 end, binary_to_list(Text));
+label(_) ->
+    false.
 
 -doc false.
 -spec wait([{string(), string()}]) -> non_neg_integer().
 wait(Headers) ->
     case [Value || {"retry-after", Value} <- Headers] of
         [Value | _] ->
-            case string:to_integer(Value) of
-                {Seconds, _} when is_integer(Seconds), Seconds >= 0 -> Seconds * 1000;
-                _ -> 1000
-            end;
+            seconds(spaceless(Value));
         [] ->
             1000
     end.
+
+%% Whole seconds only: digits, optionally between spaces; anything else is 1 s.
+seconds([C | _] = Text) when C >= $0, C =< $9 -> seconds(Text, 0);
+seconds(_Text) -> 1000.
+
+seconds([C | Rest], Sum) when C >= $0, C =< $9 ->
+    seconds(Rest, Sum * 10 + C - $0);
+seconds(Rest, Sum) ->
+    case spaceless(Rest) of
+        [] -> Sum * 1000;
+        _ -> 1000
+    end.
+
+-spec spaceless(string()) -> string().
+spaceless([$\s | Rest]) -> spaceless(Rest);
+spaceless(Text) -> Text.
 
 body(#{payload := _, payload_hash := _}) ->
     error(badarg);
