@@ -16,15 +16,23 @@ Send AI events to a Vitnum server and get receipts back.
 }).
 ```
 
-A 503, 429, timeout or lost connection is retried with the same body, so the
-same `event_id` is sent each time and the server never records the event
-twice. Anything else is returned as it is.
+A 503 or 429 that asks for a short wait, a 502, 504, timeout or lost
+connection is retried with the same body, so the same `event_id` is sent each
+time and the server never records the event twice. Retries stop at
+`deadline`. Anything else is returned as it is; redirects are not followed.
+
+Give the key as `{env, Name}`: the client then keeps only the name and reads
+the variable for each send, so the key is not in any process state that a
+crash report or `sys:get_status/1` prints.
 
 An event holds at most one of `payload` (a map, sent as it is) and
 `payload_hash` (64 lowercase hex digits). With neither, only the fact that
 the event happened is recorded. Never put personal data in `event_id`,
 `kind`, `trace_id` or `parent_event_id`: they are hashed into the chain in
 the clear.
+
+Requests go through the `vitnum_client` httpc profile, which the application
+starts, so the host application's httpc settings do not apply.
 """.
 
 -export([new/1, send/2, commitment/2]).
@@ -37,13 +45,20 @@ the clear.
 
 -define(TIMEOUT, 5000).
 -define(ATTEMPTS, 3).
+-define(DEADLINE, 10000).
 -define(MAX_WAIT, 2000).
+-define(JITTER, 250).
+-define(MIN_KEY, 32).
+
+-type key() :: binary() | {env, string()}.
 
 -type client() :: #{
     url := string(),
-    key := binary(),
+    key := key(),
     timeout := pos_integer(),
     attempts := pos_integer(),
+    deadline := pos_integer(),
+    cacerts := [binary()] | system,
     http := module()
 }.
 
@@ -74,18 +89,30 @@ the clear.
     | {unavailable, term()}.
 
 -doc """
-Make a client. `url` is the server's base URL, `key` its bearer key or
-`{env, Name}` to read it from the environment. `timeout` (milliseconds, 5000
-by default) bounds each attempt and `attempts` (3) how many are made.
+Make a client.
+
+- `url`: the server's base URL. It must be `https`, except for a loopback
+  host, and carry no user, query or fragment.
+- `key`: `{env, Name}` (recommended) or the `vtn_` key itself.
+- `timeout`: milliseconds for one attempt, 5000 by default.
+- `attempts`: 3 by default.
+- `deadline`: milliseconds for the whole send including waits, 10000 by
+  default. No attempt starts after it.
+- `cacerts`: DER certificates to trust instead of the system store, for a
+  server with a private CA.
 """.
 -spec new(map()) -> {ok, client()} | {error, {invalid_option, atom()}}.
 new(Opts) when is_map(Opts) ->
     try
+        Url = url(maps:get(url, Opts, undefined)),
+        Key = key(maps:get(key, Opts, undefined)),
         {ok, #{
-            url => url(maps:get(url, Opts, undefined)),
-            key => key(maps:get(key, Opts, undefined)),
+            url => Url,
+            key => Key,
             timeout => positive(timeout, maps:get(timeout, Opts, ?TIMEOUT)),
             attempts => positive(attempts, maps:get(attempts, Opts, ?ATTEMPTS)),
+            deadline => positive(deadline, maps:get(deadline, Opts, ?DEADLINE)),
+            cacerts => cacerts(Url, maps:get(cacerts, Opts, system)),
             http => module(maps:get(http, Opts, vitnum_client_httpc))
         }}
     catch
@@ -97,34 +124,47 @@ Send one event. Returns its receipt, the same one for a retry of a stored
 event.
 """.
 -spec send(client(), event()) -> {ok, receipt()} | {error, error()}.
-send(#{url := Url, key := Key} = Client, Event) ->
-    Body = iolist_to_binary(json:encode(body(Event))),
-    Headers = [
-        {"authorization", "Bearer " ++ binary_to_list(Key)},
-        {"content-type", "application/json"}
-    ],
-    attempt(Client, Url ++ "/v1/events", Headers, Body, 1).
+send(#{url := Url, key := Ref, deadline := Deadline} = Client, Event) ->
+    try bearer(Ref) of
+        Key ->
+            Body = iolist_to_binary(json:encode(body(Event))),
+            Headers = [
+                {"authorization", "Bearer " ++ binary_to_list(Key)},
+                {"content-type", "application/json"}
+            ],
+            Until = erlang:monotonic_time(millisecond) + Deadline,
+            attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1)
+    catch
+        throw:{invalid_option, key} -> {error, {unavailable, key_unavailable}}
+    end.
 
 -doc """
-The HMAC-SHA256 of `Content` under `Key`, as `payload_hash` wants it. Use a
-key you keep, so that a short or guessable content cannot be confirmed by
-hashing guesses.
+The HMAC-SHA256 of `Content` under `Key`, as `payload_hash` wants it. `Key`
+must be at least 32 bytes and kept by you, so that a short or guessable
+content cannot be confirmed by hashing guesses.
 """.
 -spec commitment(binary(), iodata()) -> binary().
-commitment(Key, Content) when is_binary(Key) ->
+commitment(Key, Content) when is_binary(Key), byte_size(Key) >= ?MIN_KEY ->
     binary:encode_hex(crypto:mac(hmac, sha256, Key, Content), lowercase).
 
-attempt(#{attempts := Max, timeout := Timeout, http := Http} = Client, Url, Headers, Body, N) ->
-    case answer(Http:post(Url, Headers, Body, Timeout)) of
-        {retry, Reason, _Wait} when N >= Max ->
-            {error, {unavailable, Reason}};
-        {retry, _Reason, Wait} ->
-            timer:sleep(Wait),
-            attempt(Client, Url, Headers, Body, N + 1);
+attempt(Client, Url, Headers, Body, Until, N) ->
+    #{attempts := Max, timeout := Timeout, http := Http, cacerts := CaCerts} = Client,
+    Left = Until - erlang:monotonic_time(millisecond),
+    Opts = #{timeout => max(1, min(Timeout, Left)), cacerts => CaCerts},
+    case answer(Http:post(Url, Headers, Body, Opts)) of
+        {retry, Reason, Wait} ->
+            case N < Max andalso erlang:monotonic_time(millisecond) + Wait < Until of
+                true ->
+                    timer:sleep(Wait),
+                    attempt(Client, Url, Headers, Body, Until, N + 1);
+                false ->
+                    {error, {unavailable, Reason}}
+            end;
         Done ->
             Done
     end.
 
+-doc false.
 answer({ok, Status, _Headers, Body}) when Status =:= 200; Status =:= 201 ->
     receipt(decoded(Body));
 answer({ok, 401, _Headers, _Body}) ->
@@ -133,19 +173,27 @@ answer({ok, 409, _Headers, _Body}) ->
     {error, event_id_conflict};
 answer({ok, 400, _Headers, Body}) ->
     case decoded(Body) of
-        #{~"error" := ~"invalid_event", ~"field" := Field, ~"code" := Code} ->
+        #{~"error" := ~"invalid_event", ~"field" := Field, ~"code" := Code} when
+            is_binary(Field), is_binary(Code)
+        ->
             {error, {invalid_event, Field, Code}};
         Other ->
             {error, {refused, 400, code(Other)}}
     end;
 answer({ok, Status, Headers, _Body}) when Status =:= 429; Status =:= 503 ->
-    {retry, {status, Status}, wait(Headers)};
+    case wait(Headers) of
+        Wait when Wait =< ?MAX_WAIT -> {retry, {status, Status}, Wait + jitter()};
+        _Longer -> {error, {unavailable, {status, Status}}}
+    end;
 answer({ok, Status, _Headers, _Body}) when Status =:= 502; Status =:= 504 ->
-    {retry, {status, Status}, 250};
+    {retry, {status, Status}, 250 + jitter()};
 answer({ok, Status, _Headers, Body}) ->
     {error, {refused, Status, code(decoded(Body))}};
 answer({error, Reason}) ->
-    {retry, Reason, 250}.
+    {retry, Reason, 250 + jitter()}.
+
+jitter() ->
+    rand:uniform(?JITTER).
 
 receipt(#{~"event_id" := Id, ~"sequence_num" := Seq, ~"event_hash" := Hash} = Body) when
     is_binary(Id), is_integer(Seq), Seq >= 0, is_binary(Hash)
@@ -174,14 +222,13 @@ decoded(Body) ->
 code(#{~"error" := Code}) when is_binary(Code) -> Code;
 code(_) -> ~"unknown".
 
+-doc false.
 wait(Headers) ->
     case lists:keyfind("retry-after", 1, Headers) of
         {_, Value} when is_list(Value) ->
             case string:to_integer([C || C <- Value, is_integer(C), C >= 0]) of
-                {Seconds, _} when is_integer(Seconds), Seconds >= 0 ->
-                    min(Seconds * 1000, ?MAX_WAIT);
-                _ ->
-                    1000
+                {Seconds, _} when is_integer(Seconds), Seconds >= 0 -> Seconds * 1000;
+                _ -> 1000
             end;
         _ ->
             1000
@@ -199,28 +246,63 @@ rfc3339(Micros) when is_integer(Micros) ->
 
 url(Url) when is_binary(Url) ->
     case uri_string:parse(Url) of
-        #{scheme := Scheme, host := Host} when
-            (Scheme =:= ~"https" orelse Scheme =:= ~"http"), Host =/= ~""
-        ->
-            string:trim(binary_to_list(Url), trailing, "/");
+        #{scheme := Scheme, host := Host} = Parts when is_binary(Host), Host =/= ~"" ->
+            Extra = [K || K <- [userinfo, query, fragment], is_map_key(K, Parts)],
+            case {Extra, Scheme, loopback(Host)} of
+                {[], ~"https", _} -> string:trim(binary_to_list(Url), trailing, "/");
+                {[], ~"http", true} -> string:trim(binary_to_list(Url), trailing, "/");
+                _ -> throw({invalid_option, url})
+            end;
         _ ->
             throw({invalid_option, url})
     end;
 url(_) ->
     throw({invalid_option, url}).
 
-key({env, Name}) when is_list(Name) ->
+loopback(Host) ->
+    lists:member(Host, [~"localhost", ~"127.0.0.1", ~"::1", ~"[::1]"]).
+
+key({env, Name} = Ref) when is_list(Name) ->
+    _ = env_key(Name),
+    Ref;
+key(Key) when is_binary(Key) ->
+    checked(Key);
+key(_) ->
+    throw({invalid_option, key}).
+
+bearer({env, Name}) -> env_key(Name);
+bearer(Key) -> Key.
+
+env_key(Name) ->
     case os:getenv(Name) of
-        false -> throw({invalid_option, key});
-        Value -> key(list_to_binary(Value))
-    end;
-key(<<"vtn_", _/binary>> = Key) ->
+        Value when is_list(Value) -> checked(unicode:characters_to_binary(Value));
+        _ -> throw({invalid_option, key})
+    end.
+
+checked(<<"vtn_", _/binary>> = Key) ->
     case [C || <<C>> <= Key, C =< 32 orelse C >= 127] of
         [] -> Key;
         _ -> throw({invalid_option, key})
     end;
-key(_) ->
+checked(_) ->
     throw({invalid_option, key}).
+
+cacerts(_Url, [_ | _] = Certs) ->
+    case lists:all(fun erlang:is_binary/1, Certs) of
+        true -> Certs;
+        false -> throw({invalid_option, cacerts})
+    end;
+cacerts("https" ++ _, system) ->
+    try public_key:cacerts_get() of
+        [_ | _] -> system;
+        _ -> throw({invalid_option, cacerts})
+    catch
+        error:_ -> throw({invalid_option, cacerts})
+    end;
+cacerts(_Url, system) ->
+    system;
+cacerts(_Url, _) ->
+    throw({invalid_option, cacerts}).
 
 positive(_Name, N) when is_integer(N), N > 0 -> N;
 positive(Name, _) -> throw({invalid_option, Name}).

@@ -22,7 +22,7 @@ event() ->
 
 sent_body(N) ->
     case lists:nth(N, ?FAKE:sent()) of
-        {_Url, _Headers, Body, _Timeout} when is_binary(Body) -> json:decode(Body)
+        {_Url, _Headers, Body, _Opts} when is_binary(Body) -> json:decode(Body)
     end.
 
 new_refuses_bad_options_test_() ->
@@ -53,14 +53,76 @@ new_refuses_bad_options_test_() ->
         ?_assertEqual(
             {error, {invalid_option, http}},
             vitnum_client:new(#{url => ~"https://x", key => ?KEY, http => "m"})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, deadline}},
+            vitnum_client:new(#{url => ~"https://x", key => ?KEY, deadline => 0})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, cacerts}},
+            vitnum_client:new(#{url => ~"https://x", key => ?KEY, cacerts => [x]})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, cacerts}},
+            vitnum_client:new(#{url => ~"https://x", key => ?KEY, cacerts => []})
         )
     ].
+
+urls_test_() ->
+    New = fun(Url) -> element(1, vitnum_client:new(#{url => Url, key => ?KEY, http => ?FAKE})) end,
+    [
+        ?_assertEqual(ok, New(~"https://v.example")),
+        ?_assertEqual(ok, New(~"https://v.example/base/")),
+        ?_assertEqual(ok, New(~"http://localhost:4000")),
+        ?_assertEqual(ok, New(~"http://127.0.0.1:4000")),
+        ?_assertEqual(ok, New(~"http://[::1]:4000")),
+        ?_assertEqual(error, New(~"http://v.example")),
+        ?_assertEqual(error, New(~"https://user:pw@v.example")),
+        ?_assertEqual(error, New(~"https://v.example/?a=1")),
+        ?_assertEqual(error, New(~"https://v.example/#f")),
+        ?_assertEqual(error, New(~"https://")),
+        ?_assertEqual(error, New("https://v.example"))
+    ].
+
+a_base_path_keeps_its_path_without_the_slash_test() ->
+    {ok, C} = vitnum_client:new(#{url => ~"https://v.example/base/", key => ?KEY, http => ?FAKE}),
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    {ok, _} = vitnum_client:send(C, event()),
+    [{Url, _, _, _}] = ?FAKE:sent(),
+    ?assertEqual("https://v.example/base/v1/events", Url).
+
+a_key_that_is_not_text_is_refused_test() ->
+    ?assertEqual(
+        {error, {invalid_option, key}}, vitnum_client:new(#{url => ~"https://x", key => 42})
+    ).
 
 key_is_read_from_the_environment_test() ->
     os:putenv("VITNUM_CLIENT_TEST_KEY", binary_to_list(?KEY)),
     try
-        ?assertMatch(
-            {ok, #{key := ?KEY}},
+        {ok, C} = vitnum_client:new(#{
+            url => ~"https://x", key => {env, "VITNUM_CLIENT_TEST_KEY"}, http => ?FAKE
+        }),
+        ?assertMatch(#{key := {env, "VITNUM_CLIENT_TEST_KEY"}}, C),
+        ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+        {ok, _} = vitnum_client:send(C, event()),
+        [{_, Headers, _, _}] = ?FAKE:sent(),
+        ?assertEqual(
+            {"authorization", "Bearer " ++ binary_to_list(?KEY)},
+            lists:keyfind("authorization", 1, Headers)
+        ),
+        os:unsetenv("VITNUM_CLIENT_TEST_KEY"),
+        ?FAKE:script([]),
+        ?assertEqual({error, {unavailable, key_unavailable}}, vitnum_client:send(C, event())),
+        ?assertEqual([], ?FAKE:sent())
+    after
+        os:unsetenv("VITNUM_CLIENT_TEST_KEY")
+    end.
+
+a_key_outside_latin1_is_refused_without_a_crash_test() ->
+    os:putenv("VITNUM_CLIENT_TEST_KEY", "vtn_" ++ [8364]),
+    try
+        ?assertEqual(
+            {error, {invalid_option, key}},
             vitnum_client:new(#{url => ~"https://x", key => {env, "VITNUM_CLIENT_TEST_KEY"}})
         )
     after
@@ -79,13 +141,13 @@ a_stored_event_returns_its_receipt_test() ->
         }},
         vitnum_client:send(client(), event())
     ),
-    [{Url, Headers, _Body, Timeout}] = ?FAKE:sent(),
+    [{Url, Headers, _Body, Opts}] = ?FAKE:sent(),
     ?assertEqual("https://v.example/v1/events", Url),
     ?assertEqual(
         {"authorization", "Bearer " ++ binary_to_list(?KEY)},
         lists:keyfind("authorization", 1, Headers)
     ),
-    ?assertEqual(5000, Timeout),
+    ?assertEqual(#{timeout => 5000, cacerts => system}, Opts),
     ?assertEqual(
         #{
             ~"event_id" => ~"e1",
@@ -167,30 +229,73 @@ optional_fields_are_sent_only_when_given_test() ->
 
 commitment_is_hmac_sha256_test() ->
     ?assertEqual(
-        ~"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
-        vitnum_client:commitment(~"Jefe", ~"what do ya want for nothing?")
+        ~"60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        vitnum_client:commitment(
+            binary:copy(<<16#aa>>, 131), ~"Test Using Larger Than Block-Size Key - Hash Key First"
+        )
     ).
 
-answers_that_are_retried_test_() ->
+a_short_commitment_key_is_refused_test_() ->
     [
-        ?_assertEqual({retry, {status, 502}, 250}, vitnum_client:answer({ok, 502, [], ~""})),
-        ?_assertEqual({retry, {status, 504}, 250}, vitnum_client:answer({ok, 504, [], ~""})),
-        ?_assertEqual({retry, closed, 250}, vitnum_client:answer({error, closed})),
-        ?_assertEqual(
-            {retry, {status, 503}, 1000},
-            vitnum_client:answer({ok, 503, [{"retry-after", "1"}], ~""})
-        ),
-        ?_assertEqual({error, {refused, 505, ~"unknown"}}, vitnum_client:answer({ok, 505, [], ~""}))
+        ?_assertError(function_clause, vitnum_client:commitment(binary:copy(~"k", 31), ~"x")),
+        ?_assertMatch(<<_:64/binary>>, vitnum_client:commitment(binary:copy(~"k", 32), ~"x"))
     ].
 
-retry_after_is_read_and_capped_test_() ->
+answers_that_are_retried_test_() ->
+    Waits = fun(Answer, Reason, Base) ->
+        [
+            ?_assertMatch({retry, Reason, W} when W > Base andalso W =< Base + 250, Answer)
+         || _ <- lists:seq(1, 20)
+        ]
+    end,
+    lists:append([
+        Waits(vitnum_client:answer({ok, 502, [], ~""}), {status, 502}, 250),
+        Waits(vitnum_client:answer({ok, 504, [], ~""}), {status, 504}, 250),
+        Waits(vitnum_client:answer({error, closed}), closed, 250),
+        Waits(vitnum_client:answer({ok, 503, [{"retry-after", "1"}], ~""}), {status, 503}, 1000),
+        Waits(vitnum_client:answer({ok, 429, [{"retry-after", "2"}], ~""}), {status, 429}, 2000),
+        [
+            ?_assertEqual(
+                {error, {unavailable, {status, 503}}},
+                vitnum_client:answer({ok, 503, [{"retry-after", "3"}], ~""})
+            ),
+            ?_assertEqual(
+                {error, {refused, 505, ~"unknown"}}, vitnum_client:answer({ok, 505, [], ~""})
+            ),
+            ?_assertEqual(
+                {error, {refused, 307, ~"unknown"}}, vitnum_client:answer({ok, 307, [], ~""})
+            )
+        ]
+    ]).
+
+the_deadline_stops_retries_test() ->
+    {ok, C} = vitnum_client:new(#{
+        url => ~"https://v", key => ?KEY, http => ?FAKE, attempts => 5, deadline => 800
+    }),
+    ?FAKE:script(lists:duplicate(5, {ok, 503, [{"retry-after", "1"}], ~""})),
+    T0 = erlang:monotonic_time(millisecond),
+    ?assertEqual({error, {unavailable, {status, 503}}}, vitnum_client:send(C, event())),
+    ?assertEqual(1, length(?FAKE:sent())),
+    ?assert(erlang:monotonic_time(millisecond) - T0 < 500).
+
+an_attempt_gets_only_the_time_left_test() ->
+    {ok, C} = vitnum_client:new(#{
+        url => ~"https://v", key => ?KEY, http => ?FAKE, timeout => 5000, deadline => 1200
+    }),
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    {ok, _} = vitnum_client:send(C, event()),
+    [{_, _, _, #{timeout := T}}] = ?FAKE:sent(),
+    ?assert(T =< 1200 andalso T > 1000).
+
+retry_after_is_read_test_() ->
     [
         ?_assertEqual(Wait, vitnum_client:wait(Headers))
      || {Headers, Wait} <- [
             {[{"retry-after", "0"}], 0},
             {[{"retry-after", "1"}], 1000},
             {[{"retry-after", "2"}], 2000},
-            {[{"retry-after", "3"}], 2000},
+            {[{"retry-after", "3"}], 3000},
+            {[{"retry-after", "60"}], 60000},
             {[{"retry-after", "-1"}], 1000},
             {[{"retry-after", "soon"}], 1000},
             {[{"retry-after", ~"1"}], 1000},

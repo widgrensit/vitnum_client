@@ -1,9 +1,10 @@
 -module(vitnum_gakudan_audit_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
 
 -define(KEY, ~"vtn_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG").
 -define(FAKE, vitnum_client_fake_http).
--define(SECRET, ~"0123456789abcdef").
+-define(SECRET, ~"0123456789abcdef0123456789abcdef").
 -define(RECEIPT, ~"{\"event_id\":\"x\",\"sequence_num\":1,\"event_hash\":\"ab\"}").
 
 opts(Extra) ->
@@ -23,7 +24,7 @@ event() ->
 
 sent() ->
     case ?FAKE:sent() of
-        [{_Url, _Headers, Body, _Timeout}] when is_binary(Body) -> json:decode(Body)
+        [{_Url, _Headers, Body, _Opts}] when is_binary(Body) -> json:decode(Body)
     end.
 
 init_refuses_bad_options_test_() ->
@@ -66,20 +67,23 @@ an_event_is_recorded_without_content_by_default_test() ->
             ~"kind" := ~"gakudan.run_started",
             ~"occurred_at" := ~"2026-12-19T08:00:00.123000Z",
             ~"trace_id" := ~"r1",
-            ~"event_id" := <<"gk-", _:40/binary>>
+            ~"event_id" := <<"gk-", _:40/binary>>,
+            ~"occurred_at" := _
         },
         Body
     ).
 
-the_event_id_follows_the_event_test() ->
+the_event_id_is_random_test() ->
     State = state(#{}),
     Id = fun(Event) ->
         ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
         ok = vitnum_gakudan_audit:record(State, Event),
         maps:get(~"event_id", sent())
     end,
-    ?assertEqual(Id(event()), Id(event())),
-    ?assertNotEqual(Id(event()), Id((event())#{timestamp => 1797667200124})).
+    ?assertNotEqual(Id(event()), Id(event())),
+    Canonical = vitnum_gakudan_audit:commitment_input(event()),
+    Hex = binary:encode_hex(crypto:hash(sha256, Canonical), lowercase),
+    ?assertNotEqual(<<"gk-", (binary:part(Hex, 0, 40))/binary>>, Id(event())).
 
 hashed_content_is_an_hmac_of_canonical_json_test() ->
     ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
@@ -90,15 +94,25 @@ hashed_content_is_an_hmac_of_canonical_json_test() ->
     ?assertEqual(vitnum_client:commitment(?SECRET, Canonical), maps:get(~"payload_hash", Body)),
     ?assertNot(maps:is_key(~"payload", Body)).
 
-a_commitment_key_is_read_from_the_environment_test() ->
-    os:putenv("VITNUM_CLIENT_TEST_SECRET", binary_to_list(?SECRET)),
+a_commitment_key_is_read_from_the_environment_for_each_event_test() ->
+    os:putenv("VITNUM_CLIENT_TEST_SECRET", binary_to_list(base64:encode(?SECRET))),
     try
-        ?assertMatch(
-            {ok, #{content := {hashed, ?SECRET}}},
-            vitnum_gakudan_audit:init(
-                opts(#{content => {hashed, {env, "VITNUM_CLIENT_TEST_SECRET"}}})
-            )
-        )
+        Ref = {env, "VITNUM_CLIENT_TEST_SECRET"},
+        {ok, State} = vitnum_gakudan_audit:init(opts(#{content => {hashed, Ref}})),
+        ?assertMatch(#{content := {hashed, Ref}}, State),
+        ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+        ok = vitnum_gakudan_audit:record(State, event()),
+        ?assertEqual(
+            vitnum_client:commitment(?SECRET, vitnum_gakudan_audit:commitment_input(event())),
+            maps:get(~"payload_hash", sent())
+        ),
+        os:unsetenv("VITNUM_CLIENT_TEST_SECRET"),
+        ?FAKE:script([]),
+        ?assertEqual(
+            {error, {unavailable, commitment_key_unavailable}},
+            vitnum_gakudan_audit:record(State, event())
+        ),
+        ?assertEqual([], ?FAKE:sent())
     after
         os:unsetenv("VITNUM_CLIENT_TEST_SECRET")
     end.
@@ -138,7 +152,7 @@ payload_makes_any_term_json_test() ->
         #{
             ~"1" := true,
             ~"ok" := null,
-            ~"raw" := #{~"base64" := ~"/w=="},
+            ~"raw" := #{~"$bytes" := ~"/w=="},
             ~"f" := 1.5,
             ~"empty" := [],
             ~"list" := [~"a", 2]
@@ -154,11 +168,7 @@ a_failure_is_returned_for_on_error_to_decide_test() ->
     ?assertEqual({error, event_id_conflict}, vitnum_gakudan_audit:record(state(#{}), event())).
 
 receipts_are_appended_to_the_file_test() ->
-    File = filename:join(
-        filename:basedir(user_cache, "vitnum_client_tests"),
-        integer_to_list(erlang:unique_integer([positive])) ++ ".jsonl"
-    ),
-    ok = filelib:ensure_dir(File),
+    File = temp_file(),
     try
         State = state(#{receipt_file => File}),
         ?FAKE:script([{ok, 201, [], ?RECEIPT}, {ok, 200, [], ?RECEIPT}]),
@@ -173,17 +183,68 @@ receipts_are_appended_to_the_file_test() ->
     end.
 
 an_unwritable_receipt_file_does_not_fail_the_event_test() ->
-    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
-    State = state(#{receipt_file => "/nonexistent-dir-vitnum/receipts.jsonl"}),
-    ?assertEqual(ok, vitnum_gakudan_audit:record(State, event())).
+    File = temp_file(),
+    try
+        State = state(#{receipt_file => File}),
+        ok = file:change_mode(File, 8#400),
+        ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+        ?assertEqual(ok, vitnum_gakudan_audit:record(State, event()))
+    after
+        file:delete(File)
+    end.
 
-the_event_id_is_a_prefix_of_the_json_hash_test() ->
-    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
-    ok = vitnum_gakudan_audit:record(state(#{}), event()),
-    Canonical =
-        ~"{\"detail\":{\"a\":\"x\",\"b\":1},\"run_id\":\"r1\",\"timestamp\":1797667200123,\"type\":\"run_started\"}",
-    Hex = binary:encode_hex(crypto:hash(sha256, Canonical), lowercase),
-    ?assertEqual(<<"gk-", (binary:part(Hex, 0, 40))/binary>>, maps:get(~"event_id", sent())).
+a_receipt_file_that_cannot_be_created_is_refused_test() ->
+    ?assertEqual(
+        {error, {invalid_option, receipt_file}},
+        vitnum_gakudan_audit:init(opts(#{receipt_file => "/nonexistent-dir-vitnum/r.jsonl"}))
+    ).
+
+a_new_receipt_file_is_private_test() ->
+    File = temp_file(),
+    try
+        _ = state(#{receipt_file => File}),
+        {ok, #file_info{mode = Mode}} = file:read_file_info(File),
+        true = is_integer(Mode),
+        ?assertEqual(8#600, Mode band 8#777)
+    after
+        file:delete(File)
+    end.
+
+temp_file() ->
+    File = filename:join(
+        filename:basedir(user_cache, "vitnum_client_tests"),
+        integer_to_list(erlang:unique_integer([positive])) ++ ".jsonl"
+    ),
+    ok = filelib:ensure_dir(File),
+    File.
+
+run_ids_must_fit_the_server_test_() ->
+    Record = fun(RunId) ->
+        ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+        vitnum_gakudan_audit:record(state(#{}), (event())#{run_id => RunId})
+    end,
+    [
+        ?_assertEqual(ok, Record(binary:copy(~"r", 255))),
+        ?_assertEqual(ok, Record(~"r")),
+        ?_assertEqual(ok, Record(<<"r", 32>>)),
+        ?_assertEqual({error, {invalid_event, run_id}}, Record(<<"r", 31>>)),
+        ?_assertEqual({error, {invalid_event, run_id}}, Record(binary:copy(~"r", 256))),
+        ?_assertEqual({error, {invalid_event, run_id}}, Record(~"")),
+        ?_assertEqual({error, {invalid_event, run_id}}, Record(<<"r", 10>>)),
+        ?_assertEqual({error, {invalid_event, run_id}}, Record(<<"r", 127>>)),
+        ?_assertEqual({error, {invalid_event, run_id}}, Record(r1))
+    ].
+
+keys_that_would_collide_are_refused_test_() ->
+    Record = fun(Detail) ->
+        ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+        vitnum_gakudan_audit:record(state(#{content => full}), (event())#{detail => Detail})
+    end,
+    [
+        ?_assertMatch({error, {ambiguous_event, _}}, Record(#{k => 1, ~"k" => 2})),
+        ?_assertMatch({error, {ambiguous_event, _}}, Record(#{~"$bytes" => ~"/w=="})),
+        ?_assertEqual(ok, Record(#{k => 1, ~"j" => 2}))
+    ].
 
 a_large_map_is_hashed_with_sorted_keys_test() ->
     ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
@@ -241,15 +302,38 @@ commitment_key_length_test_() ->
             os:unsetenv("VITNUM_CLIENT_TEST_SECRET")
         end
     end,
+    Base64 = fun(N) -> binary_to_list(base64:encode(binary:copy(~"k", N))) end,
     [
-        ?_assertEqual(error, Init(binary:copy(~"k", 15))),
-        ?_assertEqual(ok, Init(binary:copy(~"k", 16))),
-        ?_assertEqual(error, Env(lists:duplicate(15, $k))),
-        ?_assertEqual(ok, Env(lists:duplicate(16, $k)))
+        ?_assertEqual(error, Init(binary:copy(~"k", 31))),
+        ?_assertEqual(ok, Init(binary:copy(~"k", 32))),
+        ?_assertEqual(error, Env(Base64(31))),
+        ?_assertEqual(ok, Env(Base64(32))),
+        ?_assertEqual(error, Env("not base64 at all!")),
+        ?_assertEqual(error, Env([8364 | Base64(32)]))
     ].
 
 a_receipt_file_may_be_a_binary_test() ->
-    ?assertMatch(
-        {ok, #{receipt_file := ~"/tmp/r.jsonl"}},
-        vitnum_gakudan_audit:init(opts(#{receipt_file => ~"/tmp/r.jsonl"}))
-    ).
+    File =
+        case unicode:characters_to_binary(temp_file()) of
+            Bin when is_binary(Bin) -> Bin
+        end,
+    try
+        ?assertMatch(
+            {ok, #{receipt_file := File}},
+            vitnum_gakudan_audit:init(opts(#{receipt_file => File}))
+        )
+    after
+        file:delete(File)
+    end.
+
+an_existing_receipt_file_is_kept_test() ->
+    File = temp_file(),
+    ok = file:write_file(File, ~"old\n"),
+    try
+        ?assertMatch(
+            {ok, #{receipt_file := File}}, vitnum_gakudan_audit:init(opts(#{receipt_file => File}))
+        ),
+        ?assertEqual({ok, ~"old\n"}, file:read_file(File))
+    after
+        file:delete(File)
+    end.

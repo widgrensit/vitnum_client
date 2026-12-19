@@ -17,8 +17,8 @@ list(Name) ->
         _ -> []
     end.
 
-post(Url, Headers, Body, Timeout) ->
-    put({?MODULE, sent}, [{Url, Headers, Body, Timeout} | list(sent)]),
+post(Url, Headers, Body, Opts) ->
+    put({?MODULE, sent}, [{Url, Headers, Body, Opts} | list(sent)]),
     [Answer | Rest] = list(answers),
     put({?MODULE, answers}, Rest),
     Answer.
