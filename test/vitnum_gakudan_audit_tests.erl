@@ -378,3 +378,15 @@ record_with(Content, Detail) ->
 
 improper(Head, Tail) ->
     erlang:apply(erlang, '++', [[Head], Tail]).
+
+an_event_that_breaks_the_mapping_is_an_error_test_() ->
+    Record = fun(Event) ->
+        ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+        vitnum_gakudan_audit:record(state(#{}), Event)
+    end,
+    [
+        ?_assertEqual(
+            {error, {invalid_event, unencodable}}, Record((event())#{timestamp => ~"soon"})
+        ),
+        ?_assertEqual({error, {invalid_event, unencodable}}, Record((event())#{type => ~"x"}))
+    ].

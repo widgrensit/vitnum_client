@@ -244,13 +244,13 @@ code(_) -> ~"unknown".
 -doc false.
 -spec wait([{string(), string()}]) -> non_neg_integer().
 wait(Headers) ->
-    case lists:keyfind("retry-after", 1, Headers) of
-        {_, Value} when is_list(Value) ->
-            case string:to_integer([C || C <- Value, is_integer(C), C >= 0]) of
+    case [Value || {"retry-after", Value} <- Headers] of
+        [Value | _] ->
+            case string:to_integer(Value) of
                 {Seconds, _} when is_integer(Seconds), Seconds >= 0 -> Seconds * 1000;
                 _ -> 1000
             end;
-        _ ->
+        [] ->
             1000
     end.
 
@@ -268,10 +268,10 @@ url(Url) when is_binary(Url) ->
     case uri_string:parse(Url) of
         #{scheme := Scheme, host := Host} = Parts when is_binary(Host), Host =/= ~"" ->
             Extra = [K || K <- [userinfo, query, fragment], is_map_key(K, Parts)],
-            case {Extra, Scheme, loopback(Host)} of
-                {[], ~"https", _} -> string:trim(binary_to_list(Url), trailing, "/");
-                {[], ~"http", true} -> string:trim(binary_to_list(Url), trailing, "/");
-                _ -> throw({invalid_option, url})
+            Secure = Scheme =:= ~"https" orelse (Scheme =:= ~"http" andalso loopback(Host)),
+            case Extra =:= [] andalso Secure of
+                true -> string:trim(binary_to_list(Url), trailing, "/");
+                false -> throw({invalid_option, url})
             end;
         _ ->
             throw({invalid_option, url})

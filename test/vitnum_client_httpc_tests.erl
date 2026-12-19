@@ -223,23 +223,27 @@ a_long_retry_after_on_503_fails_at_once_test() ->
     gen_tcp:close(Listen).
 
 busy(Listen, Parent) ->
+    busy(Listen, Parent, "60").
+
+busy(Listen, Parent, Wait) ->
     case gen_tcp:accept(Listen) of
         {ok, S} ->
-            _ = spawn(fun() -> busy_reply(S, Parent) end),
-            busy(Listen, Parent);
+            _ = spawn(fun() -> busy_reply(S, Parent, Wait) end),
+            busy(Listen, Parent, Wait);
         {error, _} ->
             ok
     end.
 
-busy_reply(S, Parent) ->
+busy_reply(S, Parent, Wait) ->
     case gen_tcp:recv(S, 0, 10000) of
         {ok, _} ->
             Parent ! hit,
-            ok = gen_tcp:send(
-                S,
-                ~"HTTP/1.1 503 Service Unavailable\r\nretry-after: 60\r\ncontent-length: 0\r\n\r\n"
-            ),
-            busy_reply(S, Parent);
+            ok = gen_tcp:send(S, [
+                "HTTP/1.1 503 Service Unavailable\r\nretry-after: ",
+                Wait,
+                "\r\ncontent-length: 0\r\n\r\n"
+            ]),
+            busy_reply(S, Parent, Wait);
         {error, _} ->
             gen_tcp:close(S)
     end.
@@ -275,3 +279,24 @@ running(Profile) ->
         _ ->
             false
     end.
+
+a_short_503_is_retried_by_the_client_only_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Self = self(),
+    Server = spawn(fun() -> busy(Listen, Self, "1") end),
+    {ok, C} = vitnum_client:new(#{
+        url => iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+        key => ?KEY,
+        attempts => 2,
+        timeout => 3000,
+        deadline => 8000
+    }),
+    Event = #{
+        event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
+    },
+    ?assertEqual({error, {unavailable, {status, 503}}}, vitnum_client:send(C, Event)),
+    ?assertEqual(2, hits(0)),
+    exit(Server, kill),
+    gen_tcp:close(Listen).

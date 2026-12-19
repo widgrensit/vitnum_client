@@ -103,6 +103,13 @@ a_base_path_keeps_its_path_without_the_slash_test() ->
     [{Url, _, _, _}] = ?FAKE:sent(),
     ?assertEqual("https://v.example/base/v1/events", Url).
 
+a_loopback_url_loses_its_slash_test() ->
+    {ok, C} = vitnum_client:new(#{url => ~"http://localhost:4000/", key => ?KEY, http => ?FAKE}),
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    {ok, _} = vitnum_client:send(C, event()),
+    [{Url, _, _, _}] = ?FAKE:sent(),
+    ?assertEqual("http://localhost:4000/v1/events", Url).
+
 a_key_that_is_not_text_is_refused_test() ->
     ?assertEqual(
         {error, {invalid_option, key}}, vitnum_client:new(#{url => ~"https://x", key => 42})
