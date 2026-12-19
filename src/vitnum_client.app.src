@@ -2,7 +2,7 @@
     {description, "Erlang client for Vitnum's evidence API, with a gakudan audit sink"},
     {vsn, git},
     {registered, []},
-    {applications, [kernel, stdlib, crypto, inets, ssl]},
+    {applications, [kernel, stdlib, crypto, public_key, inets, ssl]},
     {env, []},
     {licenses, ["MIT"]},
     {links, [{"GitHub", "https://github.com/widgrensit/vitnum_client"}]}
