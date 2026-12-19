@@ -29,4 +29,9 @@ jobs:
       enable-sbom: true
       enable-sbom-scan: true
       enable-dependency-submission: true
+      enable-mutate: true
+      mutate-diff: true
+      mutate-min-score: 75
+      enable-elp-lint: true
+      enable-elp-eqwalize: true
       enable-summary: true
