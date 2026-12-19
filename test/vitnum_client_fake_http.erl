@@ -1,5 +1,6 @@
 -module(vitnum_client_fake_http).
 -moduledoc "Answers posts from a script kept in the calling process.".
+-behaviour(vitnum_client).
 
 -export([post/4, script/1, sent/0]).
 

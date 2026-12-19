@@ -51,7 +51,7 @@ in a run's config: gakudan keeps the run config and the sink's state.
     client := vitnum_client:client(),
     ai_system := binary(),
     content := content(),
-    receipt_file := file:filename() | undefined
+    receipt_file := file:filename_all() | undefined
 }.
 
 -spec init(map()) -> {ok, state()} | {error, term()}.
@@ -92,7 +92,8 @@ record(#{client := Client, ai_system := System, content := Content} = State, Eve
     catch
         throw:{invalid_event, _} = Invalid -> {error, Invalid};
         throw:{ambiguous_event, _} = Ambiguous -> {error, Ambiguous};
-        throw:{invalid_option, content} -> {error, {unavailable, commitment_key_unavailable}}
+        throw:{invalid_option, content} -> {error, {unavailable, commitment_key_unavailable}};
+        error:_ -> {error, {invalid_event, unencodable}}
     end.
 
 -doc """
@@ -110,6 +111,9 @@ sorted by their UTF-8 bytes and no spaces. To check a hash later, recompute
 with the chain's `payload_hash`. Terms that JSON has no form for (pids,
 references, funs) are in their printed form, which may change between OTP
 releases: keep this binary next to the event if `detail` holds such terms.
+Numbers are in the OTP `json` form, which for floats (`1.0`, `1.0e21`)
+differs from JavaScript and RFC 8785, so to check a hash outside Erlang
+keep this binary rather than re-encoding the event.
 """.
 -spec commitment_input(map()) -> binary().
 commitment_input(Event) ->
@@ -126,9 +130,10 @@ event_id() ->
     <<"gk-", (binary:encode_hex(crypto:strong_rand_bytes(20), lowercase))/binary>>.
 
 run_id(RunId) when is_binary(RunId), byte_size(RunId) > 0, byte_size(RunId) =< 255 ->
-    case [C || <<C>> <= RunId, C < 32 orelse C =:= 127] of
-        [] -> RunId;
-        _ -> throw({invalid_event, run_id})
+    Control = [C || <<C>> <= RunId, C < 32 orelse C =:= 127],
+    case Control =:= [] andalso unicode:characters_to_binary(RunId) =:= RunId of
+        true -> RunId;
+        false -> throw({invalid_event, run_id})
     end;
 run_id(_) ->
     throw({invalid_event, run_id}).
@@ -157,9 +162,9 @@ jsonable(Map) when is_map(Map) ->
         false -> throw({ambiguous_event, [K || {K, _} <- Pairs]})
     end;
 jsonable(List) when is_list(List) ->
-    case io_lib:printable_unicode_list(List) andalso List =/= [] of
-        true -> unicode:characters_to_binary(List);
-        false -> [jsonable(E) || E <- List]
+    case proper(List) of
+        false -> printed(List);
+        true -> list(List)
     end;
 jsonable(Tuple) when is_tuple(Tuple) ->
     [jsonable(E) || E <- tuple_to_list(Tuple)];
@@ -177,11 +182,30 @@ jsonable(N) when is_integer(N), abs(N) < 1 bsl 63 ->
 jsonable(F) when is_float(F) ->
     F;
 jsonable(Other) ->
-    iolist_to_binary(io_lib:format("~0p", [Other])).
+    printed(Other).
 
-key(K) when is_atom(K) -> atom_to_binary(K);
-key(K) when is_binary(K) -> K;
-key(K) -> iolist_to_binary(io_lib:format("~0p", [K])).
+list(List) ->
+    case io_lib:printable_unicode_list(List) andalso List =/= [] of
+        true -> unicode:characters_to_binary(List);
+        false -> [jsonable(E) || E <- List]
+    end.
+
+proper([_ | Tail]) -> proper(Tail);
+proper([]) -> true;
+proper(_) -> false.
+
+printed(Term) ->
+    unicode:characters_to_binary(io_lib:format("~0tp", [Term])).
+
+key(K) when is_atom(K) ->
+    atom_to_binary(K);
+key(K) when is_binary(K) ->
+    case unicode:characters_to_binary(K) of
+        K -> K;
+        _ -> printed(K)
+    end;
+key(K) ->
+    printed(K).
 
 ai_system(System) when is_binary(System), byte_size(System) > 0, byte_size(System) =< 255 ->
     {ok, System};
@@ -220,12 +244,12 @@ receipt_file(File) when is_list(File); is_binary(File) ->
         true ->
             {ok, File};
         false ->
-            case file:write_file(File, <<>>, [append]) of
-                ok ->
-                    _ = file:change_mode(File, 8#600),
-                    {ok, File};
-                {error, _} ->
-                    {error, {invalid_option, receipt_file}}
+            maybe
+                ok ?= file:write_file(File, ~"", [append]),
+                ok ?= file:change_mode(File, 8#600),
+                {ok, File}
+            else
+                {error, _} -> {error, {invalid_option, receipt_file}}
             end
     end;
 receipt_file(_) ->

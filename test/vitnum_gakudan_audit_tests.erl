@@ -213,7 +213,8 @@ a_new_receipt_file_is_private_test() ->
 temp_file() ->
     File = filename:join(
         filename:basedir(user_cache, "vitnum_client_tests"),
-        integer_to_list(erlang:unique_integer([positive])) ++ ".jsonl"
+        os:getpid() ++ "-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8))) ++
+            ".jsonl"
     ),
     ok = filelib:ensure_dir(File),
     File.
@@ -337,3 +338,43 @@ an_existing_receipt_file_is_kept_test() ->
     after
         file:delete(File)
     end.
+
+record_never_raises_test_() ->
+    Details = [
+        #{<<255>> => 1},
+        #{reason => improper(~"a", ~"b")},
+        #{reason => improper(a, b)},
+        #{nested => #{<<16#C3>> => improper(1, 2)}}
+    ],
+    [
+        ?_assertMatch(ok, record_with(Content, Detail))
+     || Content <- [none, full, {hashed, ?SECRET}], Detail <- Details
+    ].
+
+an_invalid_utf8_run_id_is_refused_test() ->
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    ?assertEqual(
+        {error, {invalid_event, run_id}},
+        vitnum_gakudan_audit:record(state(#{}), (event())#{run_id => <<"r", 255>>})
+    ).
+
+odd_keys_and_lists_are_printed_test() ->
+    #{~"detail" := D} = vitnum_gakudan_audit:payload(#{
+        detail => #{<<255>> => 1, reason => improper(~"a", ~"b")}
+    }),
+    ?assertEqual(
+        #{
+            unicode:characters_to_binary("<<\"\x{ff}\">>") => 1,
+            ~"reason" => ~"[<<\"a\">>|<<\"b\">>]"
+        },
+        D
+    ).
+
+record_with(Content, Detail) ->
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    vitnum_gakudan_audit:record(
+        state(#{content => Content}), (event())#{type => run_interrupted, detail => Detail}
+    ).
+
+improper(Head, Tail) ->
+    erlang:apply(erlang, '++', [[Head], Tail]).

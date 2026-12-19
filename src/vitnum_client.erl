@@ -32,7 +32,8 @@ the event happened is recorded. Never put personal data in `event_id`,
 the clear.
 
 Requests go through the `vitnum_client` httpc profile, which the application
-starts, so the host application's httpc settings do not apply.
+starts, so the host application's httpc settings do not apply. List
+`vitnum_client` in your application's `applications`.
 """.
 
 -export([new/1, send/2, commitment/2]).
@@ -41,7 +42,15 @@ starts, so the host application's httpc settings do not apply.
 -export([answer/1, wait/1]).
 -endif.
 
--export_type([client/0, event/0, receipt/0, error/0]).
+-export_type([client/0, event/0, receipt/0, error/0, answer/0]).
+
+-type answer() ::
+    {ok, pos_integer(), [{string(), string()}], binary()} | {error, term()}.
+
+-doc "The transport `new/1`'s `http` option names; `vitnum_client_httpc` by default.".
+-callback post(string(), [{string(), string()}], binary(), #{
+    timeout := pos_integer(), cacerts := [binary()] | system
+}) -> answer().
 
 -define(TIMEOUT, 5000).
 -define(ATTEMPTS, 3).
@@ -52,7 +61,7 @@ starts, so the host application's httpc settings do not apply.
 
 -type key() :: binary() | {env, string()}.
 
--type client() :: #{
+-opaque client() :: #{
     url := string(),
     key := key(),
     timeout := pos_integer(),
@@ -165,6 +174,7 @@ attempt(Client, Url, Headers, Body, Until, N) ->
     end.
 
 -doc false.
+-spec answer(answer()) -> {ok, receipt()} | {error, error()} | {retry, term(), pos_integer()}.
 answer({ok, Status, _Headers, Body}) when Status =:= 200; Status =:= 201 ->
     receipt(decoded(Body));
 answer({ok, 401, _Headers, _Body}) ->
@@ -190,7 +200,16 @@ answer({ok, Status, _Headers, _Body}) when Status =:= 502; Status =:= 504 ->
 answer({ok, Status, _Headers, Body}) ->
     {error, {refused, Status, code(decoded(Body))}};
 answer({error, Reason}) ->
-    {retry, Reason, 250 + jitter()}.
+    case lasting(Reason) of
+        true -> {error, {unavailable, Reason}};
+        false -> {retry, Reason, 250 + jitter()}
+    end.
+
+lasting(profile_not_started) -> true;
+lasting(cacerts_unavailable) -> true;
+lasting({unexpected_response, _}) -> true;
+lasting({failed_connect, [_, {_, _, {tls_alert, _}}]}) -> true;
+lasting(_) -> false.
 
 jitter() ->
     rand:uniform(?JITTER).
@@ -223,6 +242,7 @@ code(#{~"error" := Code}) when is_binary(Code) -> Code;
 code(_) -> ~"unknown".
 
 -doc false.
+-spec wait([{string(), string()}]) -> non_neg_integer().
 wait(Headers) ->
     case lists:keyfind("retry-after", 1, Headers) of
         {_, Value} when is_list(Value) ->
@@ -263,8 +283,13 @@ loopback(Host) ->
     lists:member(Host, [~"localhost", ~"127.0.0.1", ~"::1", ~"[::1]"]).
 
 key({env, Name} = Ref) when is_list(Name) ->
-    _ = env_key(Name),
-    Ref;
+    case io_lib:printable_unicode_list(Name) of
+        true ->
+            _ = env_key(Name),
+            Ref;
+        false ->
+            throw({invalid_option, key})
+    end;
 key(Key) when is_binary(Key) ->
     checked(Key);
 key(_) ->
@@ -307,5 +332,15 @@ cacerts(_Url, _) ->
 positive(_Name, N) when is_integer(N), N > 0 -> N;
 positive(Name, _) -> throw({invalid_option, Name}).
 
-module(Mod) when is_atom(Mod) -> Mod;
-module(_) -> throw({invalid_option, http}).
+module(Mod) when is_atom(Mod) ->
+    case code:ensure_loaded(Mod) of
+        {module, Mod} ->
+            case erlang:function_exported(Mod, post, 4) of
+                true -> Mod;
+                false -> throw({invalid_option, http})
+            end;
+        _ ->
+            throw({invalid_option, http})
+    end;
+module(_) ->
+    throw({invalid_option, http}).

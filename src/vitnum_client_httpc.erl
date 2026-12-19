@@ -1,5 +1,6 @@
 -module(vitnum_client_httpc).
 -moduledoc false.
+-behaviour(vitnum_client).
 
 -export([post/4]).
 
@@ -7,8 +8,7 @@
 
 -spec post(string(), [{string(), string()}], binary(), #{
     timeout := pos_integer(), cacerts := [binary()] | system
-}) ->
-    {ok, pos_integer(), [{string(), string()}], binary()} | {error, term()}.
+}) -> vitnum_client:answer().
 post(Url, Headers, Body, #{timeout := Timeout, cacerts := CaCerts}) ->
     {ContentType, Rest} = take("content-type", Headers),
     Request = {Url, Rest, ContentType, Body},
@@ -17,6 +17,7 @@ post(Url, Headers, Body, #{timeout := Timeout, cacerts := CaCerts}) ->
             {timeout, Timeout},
             {connect_timeout, Timeout},
             {autoredirect, false},
+            {autoretry, 0},
             {ssl, tls(CaCerts)}
         ],
         httpc:request(post, Request, HttpOpts, [{body_format, binary}], ?PROFILE)

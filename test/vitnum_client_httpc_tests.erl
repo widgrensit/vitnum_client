@@ -1,5 +1,6 @@
 -module(vitnum_client_httpc_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("public_key/include/public_key.hrl").
 
 -define(OPTS, #{timeout => 5000, cacerts => system}).
 -define(KEY, ~"vtn_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG").
@@ -88,24 +89,6 @@ a_refused_connection_is_an_error_test() ->
         })
     ).
 
-https_checks_the_server_certificate_test() ->
-    {ok, _} = application:ensure_all_started(vitnum_client),
-    {ok, Listen} = ssl:listen(0, [{ip, loopback}, {reuseaddr, true} | self_signed()]),
-    {ok, {_, Port}} = ssl:sockname(Listen),
-    Acceptor = spawn_link(fun() ->
-        {ok, T} = ssl:transport_accept(Listen),
-        _ = ssl:handshake(T, 5000)
-    end),
-    Url = "https://localhost:" ++ integer_to_list(Port) ++ "/v1/events",
-    Answer = vitnum_client_httpc:post(Url, [{"content-type", "application/json"}], ~"{}", ?OPTS),
-    ?assertMatch({error, _}, Answer),
-    unlink(Acceptor),
-    ssl:close(Listen).
-
-self_signed() ->
-    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert("vitnum test", []),
-    [{cert, Cert}, {key, {'ECPrivateKey', public_key:der_encode('ECPrivateKey', Key)}}].
-
 redirects_are_not_followed_test() ->
     {ok, _} = application:ensure_all_started(vitnum_client),
     {ok, Other} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
@@ -146,19 +129,149 @@ redirects_are_not_followed_test() ->
     gen_tcp:close(Listen),
     gen_tcp:close(Other).
 
-a_private_ca_is_used_instead_of_the_system_store_test() ->
+tls_test_() ->
+    {setup, fun tls_setup/0, fun({_, _, Listen}) -> ssl:close(Listen) end, fun({Port, CaCerts, _}) ->
+        [
+            ?_assertMatch({ok, 201, _, _}, tls_post("localhost", Port, CaCerts)),
+            ?_assertMatch(
+                {error, {failed_connect, [_, {inet, _, {tls_alert, {unknown_ca, _}}}]}},
+                tls_post("localhost", Port, other_ca())
+            ),
+            ?_assertMatch(
+                {error, {failed_connect, [_, {inet, _, {tls_alert, {unknown_ca, _}}}]}},
+                tls_post("localhost", Port, system)
+            ),
+            ?_assertMatch(
+                {error, {failed_connect, [_, {inet, _, {tls_alert, {bad_certificate, _}}}]}},
+                tls_post("127.0.0.1", Port, CaCerts)
+            )
+        ]
+    end}.
+
+tls_setup() ->
     {ok, _} = application:ensure_all_started(vitnum_client),
-    #{cert := Cert} = public_key:pkix_test_root_cert("vitnum other ca", []),
-    {ok, Listen} = ssl:listen(0, [{ip, loopback}, {reuseaddr, true} | self_signed()]),
+    {Server, CaCerts} = chain(),
+    {ok, Listen} = ssl:listen(0, [{ip, loopback}, {reuseaddr, true} | Server]),
     {ok, {_, Port}} = ssl:sockname(Listen),
-    Acceptor = spawn_link(fun() ->
-        {ok, T} = ssl:transport_accept(Listen),
-        _ = ssl:handshake(T, 5000)
-    end),
-    Url = "https://localhost:" ++ integer_to_list(Port) ++ "/v1/events",
-    Answer = vitnum_client_httpc:post(
-        Url, [{"content-type", "application/json"}], ~"{}", #{timeout => 5000, cacerts => [Cert]}
+    _ = spawn(fun() -> tls_accept(Listen) end),
+    {Port, CaCerts, Listen}.
+
+chain() ->
+    Rsa = {rsa, 2048, 17},
+    San = #'Extension'{
+        extnID = ?'id-ce-subjectAltName', critical = false, extnValue = [{dNSName, "localhost"}]
+    },
+    #{server_config := Server, client_config := Client} = public_key:pkix_test_data(#{
+        server_chain => #{
+            root => [{key, Rsa}], intermediates => [], peer => [{key, Rsa}, {extensions, [San]}]
+        },
+        client_chain => #{root => [{key, Rsa}], intermediates => [], peer => [{key, Rsa}]}
+    }),
+    {Server, proplists:get_value(cacerts, Client)}.
+
+other_ca() ->
+    {_, CaCerts} = chain(),
+    CaCerts.
+
+tls_accept(Listen) ->
+    case ssl:transport_accept(Listen) of
+        {ok, T} ->
+            _ = spawn(fun() -> tls_reply(T) end),
+            tls_accept(Listen);
+        {error, _} ->
+            ok
+    end.
+
+tls_reply(T) ->
+    case ssl:handshake(T, 5000) of
+        {ok, S} ->
+            _ = ssl:recv(S, 0, 5000),
+            ok = ssl:send(
+                S, ~"HTTP/1.1 201 Created\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+            ),
+            ssl:close(S);
+        {error, _} ->
+            ok
+    end.
+
+tls_post(Host, Port, CaCerts) ->
+    Url = "https://" ++ Host ++ ":" ++ integer_to_list(Port) ++ "/v1/events",
+    vitnum_client_httpc:post(
+        Url, [{"content-type", "application/json"}], ~"{}", #{timeout => 5000, cacerts => CaCerts}
+    ).
+
+a_long_retry_after_on_503_fails_at_once_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Self = self(),
+    Server = spawn(fun() -> busy(Listen, Self) end),
+    {ok, C} = vitnum_client:new(#{
+        url => iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+        key => ?KEY,
+        timeout => 2000,
+        deadline => 4000
+    }),
+    T0 = erlang:monotonic_time(millisecond),
+    Event = #{
+        event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
+    },
+    ?assertEqual({error, {unavailable, {status, 503}}}, vitnum_client:send(C, Event)),
+    ?assert(erlang:monotonic_time(millisecond) - T0 < 1000),
+    ?assertEqual(1, hits(0)),
+    exit(Server, kill),
+    gen_tcp:close(Listen).
+
+busy(Listen, Parent) ->
+    case gen_tcp:accept(Listen) of
+        {ok, S} ->
+            _ = spawn(fun() -> busy_reply(S, Parent) end),
+            busy(Listen, Parent);
+        {error, _} ->
+            ok
+    end.
+
+busy_reply(S, Parent) ->
+    case gen_tcp:recv(S, 0, 10000) of
+        {ok, _} ->
+            Parent ! hit,
+            ok = gen_tcp:send(
+                S,
+                ~"HTTP/1.1 503 Service Unavailable\r\nretry-after: 60\r\ncontent-length: 0\r\n\r\n"
+            ),
+            busy_reply(S, Parent);
+        {error, _} ->
+            gen_tcp:close(S)
+    end.
+
+hits(N) ->
+    receive
+        hit -> hits(N + 1)
+    after 200 -> N
+    end.
+
+the_application_starts_and_stops_its_profile_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    ?assert(running(vitnum_client)),
+    ok = application:stop(vitnum_client),
+    ?assertNot(running(vitnum_client)),
+    ?assertEqual(
+        {error, profile_not_started},
+        vitnum_client_httpc:post(
+            "http://127.0.0.1:1/v1/events",
+            [{"content-type", "application/json"}],
+            ~"{}",
+            #{timeout => 1000, cacerts => system}
+        )
     ),
-    ?assertMatch({error, _}, Answer),
-    unlink(Acceptor),
-    ssl:close(Listen).
+    {ok, _} = application:ensure_all_started(vitnum_client).
+
+running(Profile) ->
+    case inets:services_info() of
+        Services when is_list(Services) ->
+            lists:member(
+                {profile, Profile}, lists:append([I || {httpc, _, I} <- Services, is_list(I)])
+            );
+        _ ->
+            false
+    end.

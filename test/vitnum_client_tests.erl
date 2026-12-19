@@ -36,7 +36,7 @@ new_refuses_bad_options_test_() ->
         ),
         ?_assertEqual(
             {error, {invalid_option, key}},
-            vitnum_client:new(#{url => ~"https://x", key => <<"vtn_a b">>})
+            vitnum_client:new(#{url => ~"https://x", key => ~"vtn_a b"})
         ),
         ?_assertEqual(
             {error, {invalid_option, key}},
@@ -53,6 +53,18 @@ new_refuses_bad_options_test_() ->
         ?_assertEqual(
             {error, {invalid_option, http}},
             vitnum_client:new(#{url => ~"https://x", key => ?KEY, http => "m"})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, http}},
+            vitnum_client:new(#{url => ~"https://x", key => ?KEY, http => no_such_module})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, http}},
+            vitnum_client:new(#{url => ~"https://x", key => ?KEY, http => lists})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, key}},
+            vitnum_client:new(#{url => ~"https://x", key => {env, [foo]}})
         ),
         ?_assertEqual(
             {error, {invalid_option, deadline}},
@@ -264,6 +276,30 @@ answers_that_are_retried_test_() ->
             ),
             ?_assertEqual(
                 {error, {refused, 307, ~"unknown"}}, vitnum_client:answer({ok, 307, [], ~""})
+            ),
+            ?_assertEqual(
+                {error, {unavailable, profile_not_started}},
+                vitnum_client:answer({error, profile_not_started})
+            ),
+            ?_assertEqual(
+                {error, {unavailable, cacerts_unavailable}},
+                vitnum_client:answer({error, cacerts_unavailable})
+            ),
+            ?_assertEqual(
+                {error, {unavailable, {unexpected_response, x}}},
+                vitnum_client:answer({error, {unexpected_response, x}})
+            ),
+            ?_assertMatch(
+                {error, {unavailable, {failed_connect, _}}},
+                vitnum_client:answer(
+                    {error, {failed_connect, [{to_address, x}, {inet, [inet], {tls_alert, x}}]}}
+                )
+            ),
+            ?_assertMatch(
+                {retry, {failed_connect, _}, _},
+                vitnum_client:answer(
+                    {error, {failed_connect, [{to_address, x}, {inet, [inet], econnrefused}]}}
+                )
             )
         ]
     ]).
@@ -298,7 +334,6 @@ retry_after_is_read_test_() ->
             {[{"retry-after", "60"}], 60000},
             {[{"retry-after", "-1"}], 1000},
             {[{"retry-after", "soon"}], 1000},
-            {[{"retry-after", ~"1"}], 1000},
             {[{"other", "1"}, {"retry-after", "1 "}], 1000},
             {[], 1000}
         ]
@@ -326,6 +361,12 @@ key_characters_test_() ->
         ?_assertEqual(error, New(<<"vtn_a", 127>>)),
         ?_assertEqual(ok, New(<<"vtn_a", 33, 126>>))
     ].
+
+defaults_test() ->
+    ?assertMatch(
+        {ok, #{timeout := 5000, attempts := 3, deadline := 10000, cacerts := system}},
+        vitnum_client:new(#{url => ~"https://x", key => ?KEY})
+    ).
 
 the_smallest_timeout_is_one_test() ->
     ?assertMatch(

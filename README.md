@@ -7,6 +7,9 @@ Pre-release. The API follows the Vitnum server and may change before 1.0.
 
 ## Send an event
 
+Add `vitnum_client` to your release and to your application's
+`applications`, so its HTTP profile is started.
+
 ```erlang
 {ok, Client} = vitnum_client:new(#{url => ~"https://vitnum.example.eu", key => {env, "VITNUM_KEY"}}),
 {ok, #{sequence_num := Seq, event_hash := Hash}} = vitnum_client:send(Client, #{
