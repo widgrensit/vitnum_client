@@ -380,3 +380,74 @@ the_smallest_timeout_is_one_test() ->
         {ok, #{timeout := 1, attempts := 1}},
         vitnum_client:new(#{url => ~"https://x", key => ?KEY, timeout => 1, attempts => 1})
     ).
+
+vectors() ->
+    {ok, Bin} = file:read_file(filename:join(filename:dirname(?FILE), "vectors.json")),
+    case json:decode(Bin) of
+        #{} = Vectors -> Vectors
+    end.
+
+canonical_matches_the_shared_vectors_test_() ->
+    #{~"jcs" := Cases, ~"jcs_commitment_key_hex" := KeyHex} = vectors(),
+    Key = binary:decode_hex(KeyHex),
+    [
+        ?_assertEqual(
+            {Canonical, Commitment},
+            {
+                vitnum_client:canonical(json:decode(Input)),
+                vitnum_client:commitment_of(Key, json:decode(Input))
+            }
+        )
+     || #{~"input" := Input, ~"canonical" := Canonical, ~"commitment" := Commitment} <- Cases
+    ].
+
+hmac_matches_the_shared_vectors_test_() ->
+    #{~"hmac_sha256" := Cases} = vectors(),
+    [
+        ?_assertEqual(Hex, vitnum_client:commitment(binary:decode_hex(KeyHex), Data))
+     || #{~"key_hex" := KeyHex, ~"data" := Data, ~"hex" := Hex} <- Cases
+    ].
+
+occurred_at_matches_the_shared_vectors_test_() ->
+    #{~"rfc3339" := Cases} = vectors(),
+    [
+        ?_test(begin
+            ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+            {ok, _} = vitnum_client:send(client(), (event())#{occurred_at => Micros}),
+            ?assertEqual(Text, maps:get(~"occurred_at", sent_body(1)))
+        end)
+     || #{~"unix_micros" := Micros, ~"text" := Text} <- Cases
+    ].
+
+canonical_refuses_what_json_cannot_hold_test_() ->
+    Refused = [
+        9007199254740992,
+        -9007199254740992,
+        <<16#ff>>,
+        <<16#ed, 16#a0, 16#80>>,
+        #{<<16#ff>> => 1},
+        #{key => 1},
+        undefined,
+        {1, 2},
+        self()
+    ],
+    [?_assertError(badarg, erlang:apply(vitnum_client, canonical, [Value])) || Value <- Refused].
+
+canonical_writes_numbers_and_strings_like_javascript_test_() ->
+    Cases = [
+        {0.0, ~"0"},
+        {-0.0, ~"0"},
+        {4.0, ~"4"},
+        {-1.5, ~"-1.5"},
+        {1.0e21, ~"1e+21"},
+        {1.0e20, ~"100000000000000000000"},
+        {1.0e-6, ~"0.000001"},
+        {1.0e-7, ~"1e-7"},
+        {1.25e-7, ~"1.25e-7"},
+        {123.456, ~"123.456"},
+        {9007199254740991, ~"9007199254740991"},
+        {<<"a\"\\/", 8, 12, 0, 31, 127>>, <<"\"a\\\"\\\\/\\b\\f\\u0000\\u001f", 127, "\"">>},
+        {[], ~"[]"},
+        {#{}, ~"{}"}
+    ],
+    [?_assertEqual(Text, vitnum_client:canonical(Value)) || {Value, Text} <- Cases].

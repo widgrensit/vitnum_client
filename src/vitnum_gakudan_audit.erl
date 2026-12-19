@@ -98,26 +98,25 @@ record(#{client := Client, ai_system := System, content := Content} = State, Eve
 
 -doc """
 The event as the JSON object that `full` sends and `hashed` hashes: atoms
-become strings, tuples become lists, and any other term its printed form.
+become strings, tuples become lists, and any other term, including an
+integer beyond 2^53 - 1 that JSON cannot hold exactly, its printed form.
 """.
 -spec payload(map()) -> map().
 payload(Event) ->
     jsonable(maps:with([type, run_id, timestamp, actor, agent_id, turn, detail], Event)).
 
 -doc """
-The bytes that `{hashed, Key}` signs: `payload/1` as JSON with object keys
-sorted by their UTF-8 bytes and no spaces. To check a hash later, recompute
-`HMAC-SHA256(Key, commitment_input(Event))` and compare it, as lowercase hex,
-with the chain's `payload_hash`. Terms that JSON has no form for (pids,
-references, funs) are in their printed form, which may change between OTP
-releases: keep this binary next to the event if `detail` holds such terms.
-Numbers are in the OTP `json` form, which for floats (`1.0`, `1.0e21`)
-differs from JavaScript and RFC 8785, so to check a hash outside Erlang
-keep this binary rather than re-encoding the event.
+The bytes that `{hashed, Key}` signs: `payload/1` as RFC 8785 canonical JSON
+(`vitnum_client:canonical/1`), which every Vitnum client writes the same way.
+To check a hash later, recompute `HMAC-SHA256(Key, commitment_input(Event))`
+and compare it, as lowercase hex, with the chain's `payload_hash`. Terms that
+JSON has no form for (pids, references, funs) are in their printed form,
+which may change between OTP releases: keep this binary next to the event if
+`detail` holds such terms.
 """.
 -spec commitment_input(map()) -> binary().
 commitment_input(Event) ->
-    iolist_to_binary(json:encode(payload(Event), fun sorted/2)).
+    vitnum_client:canonical(payload(Event)).
 
 content(none, _Event) ->
     #{};
@@ -149,11 +148,6 @@ kept(#{receipt_file := File}, Receipt) ->
             ok
     end.
 
-sorted(Map, Encode) when is_map(Map) ->
-    json:encode_key_value_list(lists:keysort(1, [{K, V} || K := V <- Map]), Encode);
-sorted(Other, Encode) ->
-    json:encode_value(Other, Encode).
-
 jsonable(Map) when is_map(Map) ->
     Pairs = [{key(K), jsonable(V)} || K := V <- Map],
     Object = maps:from_list(Pairs),
@@ -177,7 +171,7 @@ jsonable(Bin) when is_binary(Bin) ->
         Bin -> Bin;
         _ -> #{?BYTES => base64:encode(Bin)}
     end;
-jsonable(N) when is_integer(N), abs(N) < 1 bsl 63 ->
+jsonable(N) when is_integer(N), abs(N) < 1 bsl 53 ->
     N;
 jsonable(F) when is_float(F) ->
     F;

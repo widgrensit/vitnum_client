@@ -36,7 +36,7 @@ starts, so the host application's httpc settings do not apply. List
 `vitnum_client` in your application's `applications`.
 """.
 
--export([new/1, send/2, commitment/2]).
+-export([new/1, send/2, commitment/2, canonical/1, commitment_of/2]).
 
 -ifdef(TEST).
 -export([answer/1, wait/1]).
@@ -58,6 +58,7 @@ starts, so the host application's httpc settings do not apply. List
 -define(MAX_WAIT, 2000).
 -define(JITTER, 250).
 -define(MIN_KEY, 32).
+-define(MAX_SAFE, 9007199254740991).
 
 -type key() :: binary() | {env, string()}.
 
@@ -155,6 +156,114 @@ content cannot be confirmed by hashing guesses.
 -spec commitment(binary(), iodata()) -> binary().
 commitment(Key, Content) when is_binary(Key), byte_size(Key) >= ?MIN_KEY ->
     binary:encode_hex(crypto:mac(hmac, sha256, Key, Content), lowercase).
+
+-doc """
+`Value` as RFC 8785 canonical JSON: object keys sorted by UTF-16 code units,
+no spaces, numbers as JavaScript writes them. Every Vitnum client gives the
+same bytes for the same value, so a commitment made here can be checked from
+a copy of the content in any language.
+
+`Value` is what `json:decode/1` returns: maps with binary keys, lists, UTF-8
+binaries, numbers, `true`, `false` and `null`. An integer beyond 2^53 - 1,
+which JSON numbers cannot hold exactly, raises `badarg`, as does any other
+term.
+""".
+-spec canonical(json:decode_value()) -> binary().
+canonical(Value) ->
+    iolist_to_binary(jcs(Value)).
+
+-doc "`commitment/2` of `canonical/1` of `Value`.".
+-spec commitment_of(binary(), json:decode_value()) -> binary().
+commitment_of(Key, Value) ->
+    commitment(Key, canonical(Value)).
+
+jcs(Map) when is_map(Map) ->
+    Pairs = lists:sort([{utf16(K), K, V} || K := V <- Map]),
+    [${, lists:join($,, [[string(K), $:, jcs(V)] || {_, K, V} <- Pairs]), $}];
+jcs(List) when is_list(List) ->
+    [$[, lists:join($,, [jcs(V) || V <- List]), $]];
+jcs(Bin) when is_binary(Bin) ->
+    string(Bin);
+jcs(true) ->
+    ~"true";
+jcs(false) ->
+    ~"false";
+jcs(null) ->
+    ~"null";
+jcs(N) when is_integer(N), abs(N) =< ?MAX_SAFE ->
+    integer_to_binary(N);
+jcs(F) when is_float(F) ->
+    number(F);
+jcs(_) ->
+    error(badarg).
+
+utf16(Key) when is_binary(Key) ->
+    case unicode:characters_to_binary(Key, utf8, utf16) of
+        Units when is_binary(Units) -> Units;
+        _ -> error(badarg)
+    end;
+utf16(_) ->
+    error(badarg).
+
+string(Bin) ->
+    case unicode:characters_to_binary(Bin) of
+        Bin -> [$", [escape(C) || <<C>> <= Bin], $"];
+        _ -> error(badarg)
+    end.
+
+escape($") -> ~"\\\"";
+escape($\\) -> ~"\\\x{5C}";
+escape($\b) -> ~"\\b";
+escape($\t) -> ~"\\t";
+escape($\n) -> ~"\\n";
+escape($\f) -> ~"\\f";
+escape($\r) -> ~"\\r";
+escape(C) when C < 16#20 -> [~"\\u00", binary:encode_hex(<<C>>, lowercase)];
+escape(C) -> C.
+
+%% ECMAScript Number::toString from the shortest round-trip digits: the value
+%% is 0.Digits * 10^Point.
+number(F) when F == 0 ->
+    ~"0";
+number(F) when F < 0 ->
+    [$-, number(-F)];
+number(F) ->
+    {Mantissa, Exp} =
+        case binary:split(float_to_binary(F, [short]), ~"e") of
+            [M, E] -> {M, binary_to_integer(E)};
+            [M] -> {M, 0}
+        end,
+    [Int, Frac] = [binary_to_list(Part) || Part <- binary:split(Mantissa, ~".")],
+    Zero = fun(C) -> C =:= $0 end,
+    All = Int ++ Frac,
+    Significant = lists:dropwhile(Zero, All),
+    Point = length(Int) + Exp - (length(All) - length(Significant)),
+    layout(lists:reverse(lists:dropwhile(Zero, lists:reverse(Significant))), Point).
+
+layout(Digits, Point) ->
+    K = length(Digits),
+    if
+        K =< Point, Point =< 21 ->
+            Digits ++ lists:duplicate(Point - K, $0);
+        0 < Point, Point =< 21 ->
+            {Int, Frac} = lists:split(Point, Digits),
+            Int ++ "." ++ Frac;
+        -6 < Point, Point =< 0 ->
+            "0." ++ lists:duplicate(-Point, $0) ++ Digits;
+        true ->
+            [First | Rest] = Digits,
+            Mantissa =
+                case Rest of
+                    [] -> [First];
+                    _ -> [First, $. | Rest]
+                end,
+            Sign =
+                case Point - 1 < 0 of
+                    true -> "-";
+                    false -> "+"
+                end,
+            Mantissa ++ "e" ++ Sign ++ integer_to_list(abs(Point - 1))
+    end.
 
 attempt(Client, Url, Headers, Body, Until, N) ->
     #{attempts := Max, timeout := Timeout, http := Http, cacerts := CaCerts} = Client,
