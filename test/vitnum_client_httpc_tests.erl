@@ -306,7 +306,7 @@ an_oversized_answer_is_not_read_or_retried_test() ->
     {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
     {ok, Port} = inet:port(Listen),
     Self = self(),
-    Server = spawn_link(fun() -> large(Listen, Self, 2) end),
+    Server = spawn_link(fun() -> large(Listen, Self, 2, length) end),
     Url = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
     {ok, Client} = vitnum_client:new(#{url => Url, key => ?KEY}),
     Event = #{
@@ -315,6 +315,26 @@ an_oversized_answer_is_not_read_or_retried_test() ->
     ?assertMatch(
         {error, {unavailable, malformed_receipt, body_too_big}}, vitnum_client:send(Client, Event)
     ),
+    served(Server, Listen).
+
+a_chunked_oversized_answer_is_cut_off_test() ->
+    {ok, _} = application:ensure_all_started(vitnum_client),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    Self = self(),
+    Server = spawn_link(fun() -> large(Listen, Self, 2, chunked) end),
+    Url = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+    {ok, Client} = vitnum_client:new(#{url => Url, key => ?KEY}),
+    Event = #{
+        event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
+    },
+    ?assertMatch(
+        {error, {unavailable, malformed_receipt, {body_too_long, _}}},
+        vitnum_client:send(Client, Event)
+    ),
+    served(Server, Listen).
+
+served(Server, Listen) ->
     receive
         {served, 1} -> ok
     after 5000 -> error(not_served)
@@ -327,16 +347,27 @@ an_oversized_answer_is_not_read_or_retried_test() ->
     exit(Server, kill),
     gen_tcp:close(Listen).
 
-large(_Listen, _Parent, 0) ->
+large(_Listen, _Parent, 0, _Framing) ->
     ok;
-large(Listen, Parent, Left) ->
+large(Listen, Parent, Left, Framing) ->
     {ok, Socket} = gen_tcp:accept(Listen),
     _ = read(Socket, <<>>),
-    ok = gen_tcp:send(Socket, [
+    _ = gen_tcp:send(Socket, oversized(Framing)),
+    Parent ! {served, 3 - Left},
+    gen_tcp:close(Socket),
+    large(Listen, Parent, Left - 1, Framing).
+
+oversized(length) ->
+    [
         "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n",
         "connection: close\r\n\r\n",
         binary:copy(~" ", 1000000)
-    ]),
-    Parent ! {served, 3 - Left},
-    gen_tcp:close(Socket),
-    large(Listen, Parent, Left - 1).
+    ];
+oversized(chunked) ->
+    Chunk = binary:copy(~" ", 100000),
+    [
+        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n",
+        "connection: close\r\n\r\n",
+        [["186A0\r\n", Chunk, "\r\n"] || _ <- lists:seq(1, 10)],
+        "0\r\n\r\n"
+    ].

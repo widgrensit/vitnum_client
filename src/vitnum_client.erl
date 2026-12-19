@@ -21,8 +21,10 @@ connection is retried with the same body, so the same `event_id` is sent each
 time and the server never records the event twice. `retry-after` counts
 only as whole seconds; any other form means one second. Retries stop at
 `deadline`. Anything else is returned as it is; redirects are not followed.
-An answer whose body is over 64 KiB is not read and gives
-`{unavailable, malformed_receipt, body_too_big}`. Error codes and field
+An answer whose body is over 64 KiB is not read further and gives
+`{unavailable, malformed_receipt, Cause}`; httpc cannot cap a body that has
+neither a length nor chunks and ends when the server closes, so that one is
+bounded only by `timeout`. Error codes and field
 names from the server are kept only when they are 1 to 64 printable ASCII
 characters, and are `<<"unknown">>` otherwise.
 When the event cannot be stored for now, the error is `{unavailable, Reason}`
@@ -398,6 +400,7 @@ transport(cacerts_unavailable) -> {lasting, config};
 transport({unexpected_response, _}) -> {lasting, connection};
 transport({could_not_parse_as_http, _}) -> {lasting, connection};
 transport(body_too_big) -> {lasting, malformed_receipt};
+transport({body_too_long, _}) -> {lasting, malformed_receipt};
 transport({failed_connect, [_, {_, _, {tls_alert, _}}]}) -> {lasting, tls};
 transport({failed_connect, [_, {_, _, timeout}]}) -> timeout;
 transport(timeout) -> timeout;
