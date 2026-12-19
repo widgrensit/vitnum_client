@@ -444,7 +444,8 @@ canonical_refuses_what_json_cannot_hold_test_() ->
         #{key => 1},
         undefined,
         {1, 2},
-        self()
+        self(),
+        erlang:apply(erlang, '++', [[1], 2])
     ],
     [?_assertError(badarg, erlang:apply(vitnum_client, canonical, [Value])) || Value <- Refused].
 
@@ -472,8 +473,50 @@ payload_and_payload_hash_together_are_refused_test() ->
     ?assertError(badarg, vitnum_client:send(client(), (event())#{payload => #{}})),
     ?assertEqual([], ?FAKE:sent()).
 
-the_user_agent_names_the_client_test() ->
+the_user_agent_carries_the_version_test() ->
+    _ = application:load(vitnum_client),
+    {ok, Vsn} = application:get_key(vitnum_client, vsn),
+    true = is_list(Vsn),
     ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
     {ok, _} = vitnum_client:send(client(), event()),
     [{_Url, Headers, _Body, _Opts}] = ?FAKE:sent(),
-    ?assertMatch({"user-agent", "vitnum-erlang" ++ _}, lists:keyfind("user-agent", 1, Headers)).
+    ?assertEqual({"user-agent", "vitnum-erlang/" ++ Vsn}, lists:keyfind("user-agent", 1, Headers)).
+every_control_character_is_escaped_in_lowercase_test_() ->
+    Short = #{8 => ~"\\b", 9 => ~"\\t", 10 => ~"\\n", 12 => ~"\\f", 13 => ~"\\r"},
+    [
+        ?_assertEqual(
+            <<
+                $",
+                (maps:get(C, Short, <<"\\u00", (binary:encode_hex(<<C>>, lowercase))/binary>>))/binary,
+                $"
+            >>,
+            vitnum_client:canonical(<<C>>)
+        )
+     || C <- lists:seq(0, 31)
+    ].
+
+escapes_between_runs_keep_the_runs_test() ->
+    ?assertEqual(
+        <<"\"ab\\\"cd\\u0001\\\\ef\"">>,
+        vitnum_client:canonical(<<"ab\"cd", 1, "\\ef">>)
+    ).
+
+long_strings_are_canonical_in_linear_time_test_() ->
+    {timeout, 60, fun() ->
+        Ascii = binary:copy(~"a", 10_000_000),
+        Control = binary:copy(<<1>>, 1_000_000),
+        T0 = erlang:monotonic_time(microsecond),
+        Out = vitnum_client:canonical(Ascii),
+        T1 = erlang:monotonic_time(microsecond),
+        _ = vitnum_client:canonical(Control),
+        T2 = erlang:monotonic_time(microsecond),
+        ?assertEqual(10_000_002, byte_size(Out)),
+        ?assert(T1 - T0 < 1_000_000),
+        ?assert(T2 - T1 < 2_000_000)
+    end}.
+
+an_unparsable_answer_is_not_retried_and_keeps_its_bytes_out_test() ->
+    ?assertEqual(
+        {error, {unavailable, connection, {could_not_parse_as_http, 4}}},
+        vitnum_client:answer({error, {could_not_parse_as_http, ~"junk"}})
+    ).

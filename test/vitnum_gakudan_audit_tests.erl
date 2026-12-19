@@ -401,3 +401,17 @@ numbers_are_hashed_in_the_shared_canonical_form_test() ->
         ~"{\"detail\":{\"big\":\"1152921504606846976\",\"cost\":1e+21,\"ratio\":4},\"run_id\":\"r1\",\"timestamp\":1797667200123,\"type\":\"run_started\"}",
     ?assertEqual(Canonical, vitnum_gakudan_audit:commitment_input(Event)),
     ?assertEqual(vitnum_client:commitment(?SECRET, Canonical), maps:get(~"payload_hash", sent())).
+
+an_oversized_event_is_refused_before_sending_test_() ->
+    Big = (event())#{detail => #{text => binary:copy(~"a", 1_100_000)}},
+    [
+        ?_test(begin
+            ?FAKE:script([]),
+            ?assertEqual(
+                {error, {invalid_event, too_large}},
+                vitnum_gakudan_audit:record(state(#{content => Content}), Big)
+            ),
+            ?assertEqual([], ?FAKE:sent())
+        end)
+     || Content <- [full, {hashed, ?SECRET}]
+    ].

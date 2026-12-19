@@ -29,6 +29,9 @@ cannot be erased: never put names or customer numbers in them.
 - `full`: the event itself. Tool inputs and outputs in `detail` may hold
   personal data, which cannot be erased from the chain later.
 
+With `hashed` or `full`, an event larger than 1 MiB (as `erlang:external_size/1`
+counts it) is not sent and gives `{error, {invalid_event, too_large}}`.
+
 `receipt_file` appends each receipt as a JSON line, to keep receipts outside
 the Vitnum database. A new file is created readable by its owner only; rotate
 it like any log.
@@ -43,6 +46,7 @@ in a run's config: gakudan keeps the run config and the sink's state.
 
 -define(BYTES, ~"$bytes").
 -define(MIN_KEY, 32).
+-define(MAX_CONTENT, 1048576).
 
 -export([init/1, record/2, payload/1, commitment_input/1]).
 
@@ -99,7 +103,9 @@ record(#{client := Client, ai_system := System, content := Content} = State, Eve
 -doc """
 The event as the JSON object that `full` sends and `hashed` hashes: atoms
 become strings, tuples become lists, and any other term, including an
-integer beyond 2^53 - 1 that JSON cannot hold exactly, its printed form.
+integer beyond 2^53 - 1 that JSON cannot hold exactly, its printed form. A
+hash covers this JSON, not the original term, so terms with the same JSON
+(`{a, b}` and `[a, b]`, `x` and `~"x"`, `1` and `1.0`) share a hash.
 """.
 -spec payload(map()) -> map().
 payload(Event) ->
@@ -109,7 +115,8 @@ payload(Event) ->
 The bytes that `{hashed, Key}` signs: `payload/1` as RFC 8785 canonical JSON
 (`vitnum_client:canonical/1`), which every Vitnum client writes the same way.
 To check a hash later, recompute `HMAC-SHA256(Key, commitment_input(Event))`
-and compare it, as lowercase hex, with the chain's `payload_hash`. Terms that
+and compare it, as lowercase hex, with the chain's `payload_hash`; for events
+recorded before 0.2.0, use 0.1.0's `commitment_input/1`. Terms that
 JSON has no form for (pids, references, funs) are in their printed form,
 which may change between OTP releases: keep this binary next to the event if
 `detail` holds such terms.
@@ -121,9 +128,20 @@ commitment_input(Event) ->
 content(none, _Event) ->
     #{};
 content(full, Event) ->
-    #{payload => payload(Event)};
+    #{payload => payload(sized(Event))};
 content({hashed, Ref}, Event) ->
-    #{payload_hash => vitnum_client:commitment(commitment_key(Ref), commitment_input(Event))}.
+    #{
+        payload_hash => vitnum_client:commitment(
+            commitment_key(Ref), commitment_input(sized(Event))
+        )
+    }.
+
+%% Bounds the work of encoding and hashing content the model may control.
+sized(Event) ->
+    case erlang:external_size(Event) =< ?MAX_CONTENT of
+        true -> Event;
+        false -> throw({invalid_event, too_large})
+    end.
 
 event_id() ->
     <<"gk-", (binary:encode_hex(crypto:strong_rand_bytes(20), lowercase))/binary>>.
