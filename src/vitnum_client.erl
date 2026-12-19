@@ -22,16 +22,25 @@ time and the server never records the event twice. `retry-after` counts
 only as whole seconds; any other form means one second. Retries stop at
 `deadline`. Anything else is returned as it is; redirects are not followed.
 An answer whose body is over 64 KiB is not read further and gives
-`{unavailable, malformed_receipt, Cause}`; httpc cannot cap a body that has
-neither a length nor chunks and ends when the server closes, so that one is
-bounded only by `timeout`. Error codes and field
-names from the server are kept only when they are 1 to 64 printable ASCII
-characters, and are `<<"unknown">>` otherwise.
+`{unavailable, malformed_receipt, Cause}`, whatever its status: httpc drops
+the status when it refuses a body by size. httpc limits neither the status
+line nor a body that has no length and no chunks and ends when the server
+closes, so those are bounded only by `timeout` until httpc does. Error codes
+and field names from the server are kept only when they are 1 to 64
+printable ASCII characters, and are `<<"unknown">>` otherwise.
+
+A 200 or 201 is a receipt only when its `event_id` is the one sent, its
+`event_hash` is 64 lowercase hex digits and any `stream` or `content_mode`
+is a short printable label; anything else is
+`{unavailable, malformed_receipt}`.
+
 When the event cannot be stored for now, the error is `{unavailable, Reason}`
 or, for a transport failure, `{unavailable, Reason, Cause}`, with `Reason`
-one of the names every Vitnum client uses (`t:reason/0`) and `Cause` the
-transport error. A TLS 1.3 server that refuses a client certificate shows as
-`connection`, since TLS 1.3 reports that only after the handshake.
+one of the names every Vitnum client uses (`t:reason/0`). `Cause` is the
+httpc error with any server bytes replaced by their size; from an `http`
+module of your own only its tag is kept, since it may hold the request. A
+TLS 1.3 server that refuses a client certificate shows as `connection`,
+since TLS 1.3 reports that only after the handshake.
 
 Give the key as `{env, Name}`: the client then keeps only the name and reads
 the variable for each send, so the key is not in any process state that a
@@ -72,6 +81,7 @@ starts, so the host application's httpc settings do not apply. List
 -define(MIN_KEY, 32).
 -define(MAX_SAFE, 9007199254740991).
 -define(MAX_DEPTH, 1000).
+-define(LABELS, [{~"stream", stream}, {~"content_mode", content_mode}]).
 -define(CONTROL, {
     ~"\\u0000",
     ~"\\u0001",
@@ -81,12 +91,12 @@ starts, so the host application's httpc settings do not apply. List
     ~"\\u0005",
     ~"\\u0006",
     ~"\\u0007",
-    ~"\\u0008",
-    ~"\\u0009",
-    ~"\\u000a",
+    ~"\\b",
+    ~"\\t",
+    ~"\\n",
     ~"\\u000b",
-    ~"\\u000c",
-    ~"\\u000d",
+    ~"\\f",
+    ~"\\r",
     ~"\\u000e",
     ~"\\u000f",
     ~"\\u0010",
@@ -204,7 +214,7 @@ send(#{url := Url, key := Ref, deadline := Deadline} = Client, Event) ->
                 {"user-agent", user_agent()}
             ],
             Until = erlang:monotonic_time(millisecond) + Deadline,
-            attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1)
+            sent(attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1), Event)
     catch
         throw:{invalid_option, key} -> {error, {unavailable, key_unavailable}}
     end.
@@ -243,13 +253,13 @@ canonical(Value) ->
 commitment_of(Key, Value) ->
     commitment(Key, canonical(Value)).
 
-jcs(_Value, Depth) when Depth >= ?MAX_DEPTH ->
-    error(badarg);
-jcs(Map, Depth) when is_map(Map) ->
+jcs(Map, Depth) when is_map(Map), Depth < ?MAX_DEPTH ->
     Pairs = lists:keysort(1, [{utf16(K), K, V} || K := V <- Map]),
     [${, lists:join($,, [[quoted(K), $:, jcs(V, Depth + 1)] || {_, K, V} <- Pairs]), $}];
-jcs(List, Depth) when is_list(List), length(List) >= 0 ->
+jcs(List, Depth) when is_list(List), Depth < ?MAX_DEPTH, length(List) >= 0 ->
     [$[, lists:join($,, [jcs(V, Depth + 1) || V <- List]), $]];
+jcs(Value, _Depth) when is_map(Value); is_list(Value) ->
+    error(badarg);
 jcs(Value, _Depth) ->
     jcs(Value).
 
@@ -294,11 +304,6 @@ escaped(<<>>, Start, Len, Bin, Acc) ->
 
 escape($") -> ~"\\\"";
 escape($\\) -> ~"\\\x{5C}";
-escape($\b) -> ~"\\b";
-escape($\t) -> ~"\\t";
-escape($\n) -> ~"\\n";
-escape($\f) -> ~"\\f";
-escape($\r) -> ~"\\r";
 escape(C) -> element(C + 1, ?CONTROL).
 
 %% ECMAScript Number::toString from the shortest round-trip digits: the value
@@ -342,7 +347,7 @@ attempt(Client, Url, Headers, Body, Until, N) ->
     #{attempts := Max, timeout := Timeout, http := Http, cacerts := CaCerts} = Client,
     Left = Until - erlang:monotonic_time(millisecond),
     Opts = #{timeout => max(1, min(Timeout, Left)), cacerts => CaCerts},
-    case answer(Http:post(Url, Headers, Body, Opts)) of
+    case injected(Http, answer(Http:post(Url, Headers, Body, Opts))) of
         {retry, Unavailable, Wait} ->
             case N < Max andalso erlang:monotonic_time(millisecond) + Wait < Until of
                 true ->
@@ -390,6 +395,26 @@ answer({error, Cause}) ->
         Reason -> {retry, {unavailable, Reason, cause(Cause)}, 250 + jitter()}
     end.
 
+%% A receipt for another event, from a faulty server or a cache, is no proof
+%% that this event was stored.
+sent({ok, #{event_id := Id}} = Ok, #{event_id := Id}) -> Ok;
+sent({ok, _Other}, _Event) -> {error, {unavailable, malformed_receipt}};
+sent(Error, _Event) -> Error.
+
+%% A caller's own HTTP module may put the request, and so the key, in its
+%% errors: keep only the tag.
+injected(vitnum_client_httpc, Result) ->
+    Result;
+injected(_Http, {error, {unavailable, Reason, Cause}}) ->
+    {error, {unavailable, Reason, tag(Cause)}};
+injected(_Http, {retry, {unavailable, Reason, Cause}, Wait}) ->
+    {retry, {unavailable, Reason, tag(Cause)}, Wait};
+injected(_Http, Result) ->
+    Result.
+
+tag({Tag, _Detail}) -> Tag;
+tag(Cause) -> Cause.
+
 status(429) -> status_429;
 status(502) -> status_502;
 status(503) -> status_503;
@@ -409,8 +434,14 @@ transport(_) -> connection.
 %% Keeps the server's bytes out of the error, which callers may log.
 cause({could_not_parse_as_http, Data}) when is_binary(Data) ->
     {could_not_parse_as_http, byte_size(Data)};
-cause(Cause) ->
-    Cause.
+cause(Cause) when is_atom(Cause) ->
+    Cause;
+cause({failed_connect, _} = Cause) ->
+    Cause;
+cause({Tag, Detail}) when is_atom(Tag) ->
+    {Tag, erlang:external_size(Detail)};
+cause(_Cause) ->
+    unknown.
 
 user_agent() ->
     case application:get_key(vitnum_client, vsn) of
@@ -422,20 +453,24 @@ jitter() ->
     rand:uniform(?JITTER).
 
 receipt(#{~"event_id" := Id, ~"sequence_num" := Seq, ~"event_hash" := Hash} = Body) when
-    is_binary(Id), is_integer(Seq), Seq >= 0, is_binary(Hash)
+    is_binary(Id), is_integer(Seq), Seq >= 0, byte_size(Hash) =:= 64
 ->
-    Labels = labels(Body),
-    {ok, Labels#{event_id => Id, sequence_num => Seq, event_hash => Hash}};
+    Found = [{Key, maps:get(Name, Body, null)} || {Name, Key} <- ?LABELS],
+    case hex(Hash) andalso lists:all(fun({_, V}) -> V =:= null orelse label(V) end, Found) of
+        true ->
+            Labels = #{Key => V || {Key, V} <- Found, V =/= null},
+            {ok, Labels#{event_id => Id, sequence_num => Seq, event_hash => Hash}};
+        false ->
+            {error, {unavailable, malformed_receipt}}
+    end;
 receipt(_Other) ->
     {error, {unavailable, malformed_receipt}}.
 
-labels(Body) ->
-    #{
-        Key => V
-     || {Name, Key} <- [{~"stream", stream}, {~"content_mode", content_mode}],
-        V <- [maps:get(Name, Body, undefined)],
-        is_binary(V)
-    }.
+hex(Hash) ->
+    lists:all(
+        fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,
+        binary_to_list(Hash)
+    ).
 
 decoded(Body) ->
     try json:decode(Body) of
@@ -470,7 +505,6 @@ wait(Headers) ->
             1000
     end.
 
-%% Whole seconds only: digits, optionally between spaces; anything else is 1 s.
 seconds([C | _] = Text) when C >= $0, C =< $9 -> seconds(Text, 0);
 seconds(_Text) -> 1000.
 

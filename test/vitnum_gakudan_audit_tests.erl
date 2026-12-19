@@ -5,7 +5,9 @@
 -define(KEY, ~"vtn_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG").
 -define(FAKE, vitnum_client_fake_http).
 -define(SECRET, ~"0123456789abcdef0123456789abcdef").
--define(RECEIPT, ~"{\"event_id\":\"x\",\"sequence_num\":1,\"event_hash\":\"ab\"}").
+-define(RECEIPT,
+    ~"{\"event_id\":\"@sent@\",\"sequence_num\":1,\"event_hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}"
+).
 
 opts(Extra) ->
     maps:merge(#{url => ~"https://v", key => ?KEY, http => ?FAKE, ai_system => ~"claims"}, Extra).
@@ -415,3 +417,17 @@ an_oversized_event_is_refused_before_sending_test_() ->
         end)
      || Content <- [full, {hashed, ?SECRET}]
     ].
+
+an_event_of_exactly_1_mib_is_sent_test() ->
+    Empty = (event())#{detail => #{text => ~""}},
+    Fill = 1048576 - erlang:external_size(Empty),
+    Exact = Empty#{detail => #{text => binary:copy(~"a", Fill)}},
+    Over = Empty#{detail => #{text => binary:copy(~"a", Fill + 1)}},
+    ?assertEqual(1048576, erlang:external_size(Exact)),
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    ?assertEqual(ok, vitnum_gakudan_audit:record(state(#{content => {hashed, ?SECRET}}), Exact)),
+    ?FAKE:script([]),
+    ?assertEqual(
+        {error, {invalid_event, too_large}},
+        vitnum_gakudan_audit:record(state(#{content => {hashed, ?SECRET}}), Over)
+    ).
