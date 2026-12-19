@@ -20,14 +20,18 @@ A 503 or 429 that asks for a short wait, a 502, 504, timeout or lost
 connection is retried with the same body, so the same `event_id` is sent each
 time and the server never records the event twice. Retries stop at
 `deadline`. Anything else is returned as it is; redirects are not followed.
+When the server cannot be reached the error is `{unavailable, Reason}` or,
+for a transport failure, `{unavailable, Reason, Cause}`, with `Reason` one
+of the names every Vitnum client uses (`t:reason/0`) and `Cause` what httpc
+returned.
 
 Give the key as `{env, Name}`: the client then keeps only the name and reads
 the variable for each send, so the key is not in any process state that a
 crash report or `sys:get_status/1` prints.
 
 An event holds at most one of `payload` (a map, sent as it is) and
-`payload_hash` (64 lowercase hex digits). With neither, only the fact that
-the event happened is recorded. Never put personal data in `event_id`,
+`payload_hash` (64 lowercase hex digits); giving both raises `badarg`. With
+neither, only the fact that the event happened is recorded. Never put personal data in `event_id`,
 `kind`, `trace_id` or `parent_event_id`: they are hashed into the chain in
 the clear.
 
@@ -42,7 +46,7 @@ starts, so the host application's httpc settings do not apply. List
 -export([answer/1, wait/1]).
 -endif.
 
--export_type([client/0, event/0, receipt/0, error/0, answer/0]).
+-export_type([client/0, event/0, receipt/0, error/0, reason/0, answer/0]).
 
 -type answer() ::
     {ok, pos_integer(), [{string(), string()}], binary()} | {error, term()}.
@@ -96,7 +100,20 @@ starts, so the host application's httpc settings do not apply. List
     | event_id_conflict
     | {invalid_event, Field :: binary(), Code :: binary()}
     | {refused, Status :: pos_integer(), Code :: binary()}
-    | {unavailable, term()}.
+    | {unavailable, reason()}
+    | {unavailable, reason(), Cause :: term()}.
+
+-type reason() ::
+    status_429
+    | status_502
+    | status_503
+    | status_504
+    | timeout
+    | connection
+    | tls
+    | config
+    | malformed_receipt
+    | key_unavailable.
 
 -doc """
 Make a client.
@@ -140,7 +157,8 @@ send(#{url := Url, key := Ref, deadline := Deadline} = Client, Event) ->
             Body = iolist_to_binary(json:encode(body(Event))),
             Headers = [
                 {"authorization", "Bearer " ++ binary_to_list(Key)},
-                {"content-type", "application/json"}
+                {"content-type", "application/json"},
+                {"user-agent", user_agent()}
             ],
             Until = erlang:monotonic_time(millisecond) + Deadline,
             attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1)
@@ -270,20 +288,20 @@ attempt(Client, Url, Headers, Body, Until, N) ->
     Left = Until - erlang:monotonic_time(millisecond),
     Opts = #{timeout => max(1, min(Timeout, Left)), cacerts => CaCerts},
     case answer(Http:post(Url, Headers, Body, Opts)) of
-        {retry, Reason, Wait} ->
+        {retry, Unavailable, Wait} ->
             case N < Max andalso erlang:monotonic_time(millisecond) + Wait < Until of
                 true ->
                     timer:sleep(Wait),
                     attempt(Client, Url, Headers, Body, Until, N + 1);
                 false ->
-                    {error, {unavailable, Reason}}
+                    {error, Unavailable}
             end;
         Done ->
             Done
     end.
 
 -doc false.
--spec answer(answer()) -> {ok, receipt()} | {error, error()} | {retry, term(), pos_integer()}.
+-spec answer(answer()) -> {ok, receipt()} | {error, error()} | {retry, error(), pos_integer()}.
 answer({ok, Status, _Headers, Body}) when Status =:= 200; Status =:= 201 ->
     receipt(decoded(Body));
 answer({ok, 401, _Headers, _Body}) ->
@@ -301,24 +319,37 @@ answer({ok, 400, _Headers, Body}) ->
     end;
 answer({ok, Status, Headers, _Body}) when Status =:= 429; Status =:= 503 ->
     case wait(Headers) of
-        Wait when Wait =< ?MAX_WAIT -> {retry, {status, Status}, Wait + jitter()};
-        _Longer -> {error, {unavailable, {status, Status}}}
+        Wait when Wait =< ?MAX_WAIT -> {retry, {unavailable, status(Status)}, Wait + jitter()};
+        _Longer -> {error, {unavailable, status(Status)}}
     end;
 answer({ok, Status, _Headers, _Body}) when Status =:= 502; Status =:= 504 ->
-    {retry, {status, Status}, 250 + jitter()};
+    {retry, {unavailable, status(Status)}, 250 + jitter()};
 answer({ok, Status, _Headers, Body}) ->
     {error, {refused, Status, code(decoded(Body))}};
-answer({error, Reason}) ->
-    case lasting(Reason) of
-        true -> {error, {unavailable, Reason}};
-        false -> {retry, Reason, 250 + jitter()}
+answer({error, Cause}) ->
+    case transport(Cause) of
+        {lasting, Reason} -> {error, {unavailable, Reason, Cause}};
+        Reason -> {retry, {unavailable, Reason, Cause}, 250 + jitter()}
     end.
 
-lasting(profile_not_started) -> true;
-lasting(cacerts_unavailable) -> true;
-lasting({unexpected_response, _}) -> true;
-lasting({failed_connect, [_, {_, _, {tls_alert, _}}]}) -> true;
-lasting(_) -> false.
+status(429) -> status_429;
+status(502) -> status_502;
+status(503) -> status_503;
+status(504) -> status_504.
+
+transport(profile_not_started) -> {lasting, config};
+transport(cacerts_unavailable) -> {lasting, config};
+transport({unexpected_response, _}) -> {lasting, connection};
+transport({failed_connect, [_, {_, _, {tls_alert, _}}]}) -> {lasting, tls};
+transport({failed_connect, [_, {_, _, timeout}]}) -> timeout;
+transport(timeout) -> timeout;
+transport(_) -> connection.
+
+user_agent() ->
+    case application:get_key(vitnum_client, vsn) of
+        {ok, Vsn} when is_list(Vsn) -> "vitnum-erlang/" ++ Vsn;
+        _ -> "vitnum-erlang"
+    end.
 
 jitter() ->
     rand:uniform(?JITTER).
@@ -363,6 +394,8 @@ wait(Headers) ->
             1000
     end.
 
+body(#{payload := _, payload_hash := _}) ->
+    error(badarg);
 body(#{event_id := Id, ai_system := System, kind := Kind, occurred_at := At} = Event) ->
     Optional = maps:with([trace_id, parent_event_id, payload, payload_hash], Event),
     Optional#{event_id => Id, ai_system => System, kind => Kind, occurred_at => rfc3339(At)}.

@@ -199,13 +199,13 @@ a_lost_connection_is_retried_test() ->
 
 attempts_run_out_test() ->
     ?FAKE:script(lists:duplicate(3, {ok, 503, [{"retry-after", "0"}], ~""})),
-    ?assertEqual({error, {unavailable, {status, 503}}}, vitnum_client:send(client(), event())),
+    ?assertEqual({error, {unavailable, status_503}}, vitnum_client:send(client(), event())),
     ?assertEqual(3, length(?FAKE:sent())).
 
 a_gateway_error_is_retried_test() ->
     {ok, C} = vitnum_client:new(#{url => ~"https://v", key => ?KEY, http => ?FAKE, attempts => 2}),
     ?FAKE:script([{ok, 502, [], ~""}, {error, timeout}]),
-    ?assertEqual({error, {unavailable, timeout}}, vitnum_client:send(C, event())).
+    ?assertEqual({error, {unavailable, timeout, timeout}}, vitnum_client:send(C, event())).
 
 answers_that_are_not_retried_test_() ->
     Cases = [
@@ -268,14 +268,29 @@ answers_that_are_retried_test_() ->
         ]
     end,
     lists:append([
-        Waits(vitnum_client:answer({ok, 502, [], ~""}), {status, 502}, 250),
-        Waits(vitnum_client:answer({ok, 504, [], ~""}), {status, 504}, 250),
-        Waits(vitnum_client:answer({error, closed}), closed, 250),
-        Waits(vitnum_client:answer({ok, 503, [{"retry-after", "1"}], ~""}), {status, 503}, 1000),
-        Waits(vitnum_client:answer({ok, 429, [{"retry-after", "2"}], ~""}), {status, 429}, 2000),
+        Waits(vitnum_client:answer({ok, 502, [], ~""}), {unavailable, status_502}, 250),
+        Waits(vitnum_client:answer({ok, 504, [], ~""}), {unavailable, status_504}, 250),
+        Waits(vitnum_client:answer({error, closed}), {unavailable, connection, closed}, 250),
+        Waits(
+            vitnum_client:answer(
+                {error, {failed_connect, [{to_address, x}, {inet, [inet], timeout}]}}
+            ),
+            {unavailable, timeout, {failed_connect, [{to_address, x}, {inet, [inet], timeout}]}},
+            250
+        ),
+        Waits(
+            vitnum_client:answer({ok, 503, [{"retry-after", "1"}], ~""}),
+            {unavailable, status_503},
+            1000
+        ),
+        Waits(
+            vitnum_client:answer({ok, 429, [{"retry-after", "2"}], ~""}),
+            {unavailable, status_429},
+            2000
+        ),
         [
             ?_assertEqual(
-                {error, {unavailable, {status, 503}}},
+                {error, {unavailable, status_503}},
                 vitnum_client:answer({ok, 503, [{"retry-after", "3"}], ~""})
             ),
             ?_assertEqual(
@@ -285,25 +300,25 @@ answers_that_are_retried_test_() ->
                 {error, {refused, 307, ~"unknown"}}, vitnum_client:answer({ok, 307, [], ~""})
             ),
             ?_assertEqual(
-                {error, {unavailable, profile_not_started}},
+                {error, {unavailable, config, profile_not_started}},
                 vitnum_client:answer({error, profile_not_started})
             ),
             ?_assertEqual(
-                {error, {unavailable, cacerts_unavailable}},
+                {error, {unavailable, config, cacerts_unavailable}},
                 vitnum_client:answer({error, cacerts_unavailable})
             ),
             ?_assertEqual(
-                {error, {unavailable, {unexpected_response, x}}},
+                {error, {unavailable, connection, {unexpected_response, x}}},
                 vitnum_client:answer({error, {unexpected_response, x}})
             ),
             ?_assertMatch(
-                {error, {unavailable, {failed_connect, _}}},
+                {error, {unavailable, tls, {failed_connect, _}}},
                 vitnum_client:answer(
                     {error, {failed_connect, [{to_address, x}, {inet, [inet], {tls_alert, x}}]}}
                 )
             ),
             ?_assertMatch(
-                {retry, {failed_connect, _}, _},
+                {retry, {unavailable, connection, {failed_connect, _}}, _},
                 vitnum_client:answer(
                     {error, {failed_connect, [{to_address, x}, {inet, [inet], econnrefused}]}}
                 )
@@ -317,7 +332,7 @@ the_deadline_stops_retries_test() ->
     }),
     ?FAKE:script(lists:duplicate(5, {ok, 503, [{"retry-after", "1"}], ~""})),
     T0 = erlang:monotonic_time(millisecond),
-    ?assertEqual({error, {unavailable, {status, 503}}}, vitnum_client:send(C, event())),
+    ?assertEqual({error, {unavailable, status_503}}, vitnum_client:send(C, event())),
     ?assertEqual(1, length(?FAKE:sent())),
     ?assert(erlang:monotonic_time(millisecond) - T0 < 500).
 
@@ -451,3 +466,14 @@ canonical_writes_numbers_and_strings_like_javascript_test_() ->
         {#{}, ~"{}"}
     ],
     [?_assertEqual(Text, vitnum_client:canonical(Value)) || {Value, Text} <- Cases].
+
+payload_and_payload_hash_together_are_refused_test() ->
+    ?FAKE:script([]),
+    ?assertError(badarg, vitnum_client:send(client(), (event())#{payload => #{}})),
+    ?assertEqual([], ?FAKE:sent()).
+
+the_user_agent_names_the_client_test() ->
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    {ok, _} = vitnum_client:send(client(), event()),
+    [{_Url, Headers, _Body, _Opts}] = ?FAKE:sent(),
+    ?assertMatch({"user-agent", "vitnum-erlang" ++ _}, lists:keyfind("user-agent", 1, Headers)).
