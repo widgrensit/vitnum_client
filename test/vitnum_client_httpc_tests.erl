@@ -216,7 +216,7 @@ a_long_retry_after_on_503_fails_at_once_test() ->
     Event = #{
         event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
     },
-    ?assertEqual({error, {unavailable, {status, 503}}}, vitnum_client:send(C, Event)),
+    ?assertEqual({error, {unavailable, status_503}}, vitnum_client:send(C, Event)),
     ?assert(erlang:monotonic_time(millisecond) - T0 < 1000),
     ?assertEqual(1, hits(0)),
     exit(Server, kill),
@@ -296,7 +296,7 @@ a_short_503_is_retried_by_the_client_only_test() ->
     Event = #{
         event_id => ~"e1", ai_system => ~"s", kind => ~"k", occurred_at => ~"2026-12-19T08:00:00Z"
     },
-    ?assertEqual({error, {unavailable, {status, 503}}}, vitnum_client:send(C, Event)),
+    ?assertEqual({error, {unavailable, status_503}}, vitnum_client:send(C, Event)),
     ?assertEqual(2, hits(0)),
     exit(Server, kill),
     gen_tcp:close(Listen).

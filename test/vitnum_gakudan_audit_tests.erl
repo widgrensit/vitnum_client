@@ -268,18 +268,20 @@ payload_names_keys_and_atoms_plainly_test() ->
         detail => #{
             'Odd key' => 'Odd value',
             ~"bin" => 1,
-            max => (1 bsl 63) - 1,
-            over => 1 bsl 63,
-            under => -(1 bsl 63)
+            max => (1 bsl 53) - 1,
+            over => 1 bsl 53,
+            under => -(1 bsl 53),
+            min => 1 - (1 bsl 53)
         }
     }),
     ?assertEqual(
         #{
             ~"Odd key" => ~"Odd value",
             ~"bin" => 1,
-            ~"max" => (1 bsl 63) - 1,
-            ~"over" => integer_to_binary(1 bsl 63),
-            ~"under" => integer_to_binary(-(1 bsl 63))
+            ~"max" => (1 bsl 53) - 1,
+            ~"over" => integer_to_binary(1 bsl 53),
+            ~"under" => integer_to_binary(-(1 bsl 53)),
+            ~"min" => 1 - (1 bsl 53)
         },
         D
     ).
@@ -390,3 +392,12 @@ an_event_that_breaks_the_mapping_is_an_error_test_() ->
         ),
         ?_assertEqual({error, {invalid_event, unencodable}}, Record((event())#{type => ~"x"}))
     ].
+
+numbers_are_hashed_in_the_shared_canonical_form_test() ->
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    Event = (event())#{detail => #{cost => 1.0e21, ratio => 4.0, big => 1 bsl 60}},
+    ok = vitnum_gakudan_audit:record(state(#{content => {hashed, ?SECRET}}), Event),
+    Canonical =
+        ~"{\"detail\":{\"big\":\"1152921504606846976\",\"cost\":1e+21,\"ratio\":4},\"run_id\":\"r1\",\"timestamp\":1797667200123,\"type\":\"run_started\"}",
+    ?assertEqual(Canonical, vitnum_gakudan_audit:commitment_input(Event)),
+    ?assertEqual(vitnum_client:commitment(?SECRET, Canonical), maps:get(~"payload_hash", sent())).

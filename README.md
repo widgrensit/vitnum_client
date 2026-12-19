@@ -17,7 +17,7 @@ Add `vitnum_client` to your release and to your application's
     ai_system => ~"claims-triage",
     kind => ~"model.call",
     occurred_at => erlang:system_time(microsecond),
-    payload_hash => vitnum_client:commitment(CommitmentKey, Bytes)
+    payload_hash => vitnum_client:commitment_of(CommitmentKey, Content)
 }).
 ```
 
@@ -26,6 +26,13 @@ so an event is never recorded twice, until `deadline` (10 s by default) runs
 out. Redirects are not followed. The URL must be `https` except on loopback;
 `cacerts` takes a private CA. With `{env, Name}` the key is read for each send
 and never kept in process state.
+
+`commitment_of/2` hashes the RFC 8785 canonical JSON of `Content` (a map as
+`json:decode/1` returns it), which the Python, TypeScript, Go and Rust
+clients write byte for byte the same, so a commitment can be checked from a
+copy of the content in any of them. When the server cannot be reached, the
+error is `{unavailable, Reason}` or `{unavailable, Reason, Cause}`, with the
+same `Reason` names as those clients.
 
 ## Record gakudan runs
 
