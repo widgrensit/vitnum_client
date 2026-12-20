@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.5.0
+    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.5.1
     permissions:
       contents: write
       pull-requests: write
@@ -32,7 +32,7 @@ jobs:
 
   release:
     needs: ci
-    uses: Taure/erlang-ci/.github/workflows/release.yml@v2.5.0
+    uses: Taure/erlang-ci/.github/workflows/release.yml@v2.5.1
     permissions:
       contents: write
 
