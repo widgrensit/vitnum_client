@@ -17,9 +17,14 @@ Add `vitnum_client` to your release and to your application's
     ai_system => ~"claims-triage",
     kind => ~"model.call",
     occurred_at => erlang:system_time(microsecond),
-    payload_hash => vitnum_client:commitment_of(CommitmentKey, Content)
+    payload_hash => vitnum_client:commitment_of(CommitmentKey, Content),
+    commitment_scheme => vitnum_client:commitment_scheme()
 }).
 ```
+
+`commitment_scheme` names how `payload_hash` was made, so a verifier knows how
+to recompute it; it needs a Vitnum server from 62102fa on, which accepts the
+field.
 
 Busy answers, timeouts and lost connections are retried with the same body,
 so an event is never recorded twice, until `deadline` (10 s by default) runs

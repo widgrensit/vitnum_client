@@ -252,6 +252,9 @@ a_commitment_scheme_is_sent_with_its_hash_test() ->
     {ok, _} = vitnum_client:send(client(), (event())#{commitment_scheme => ~"jcs-hmac-sha256-v1"}),
     ?assertEqual(~"jcs-hmac-sha256-v1", maps:get(~"commitment_scheme", sent_body(1))).
 
+the_commitment_scheme_names_commitment_of_test() ->
+    ?assertEqual(~"jcs-hmac-sha256-v1", vitnum_client:commitment_scheme()).
+
 a_commitment_scheme_without_a_hash_is_refused_test() ->
     ?FAKE:script([]),
     Bare = maps:remove(payload_hash, (event())#{commitment_scheme => ~"jcs-hmac-sha256-v1"}),

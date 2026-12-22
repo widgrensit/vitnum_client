@@ -47,7 +47,6 @@ in a run's config: gakudan keeps the run config and the sink's state.
 
 -define(BYTES, ~"$bytes").
 -define(MIN_KEY, 32).
--define(SCHEME, ~"jcs-hmac-sha256-v1").
 -define(MAX_CONTENT, 1048576).
 
 -export([init/1, record/2, payload/1, commitment_input/1]).
@@ -136,7 +135,7 @@ content({hashed, Ref}, Event) ->
         payload_hash => vitnum_client:commitment(
             commitment_key(Ref), commitment_input(sized(Event))
         ),
-        commitment_scheme => ?SCHEME
+        commitment_scheme => vitnum_client:commitment_scheme()
     }.
 
 %% Bounds the work of encoding and hashing content the model may control.
