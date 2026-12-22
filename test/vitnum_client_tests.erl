@@ -244,7 +244,20 @@ optional_fields_are_sent_only_when_given_test() ->
     Body = sent_body(1),
     ?assertEqual({~"t", #{~"a" => 1}}, {maps:get(~"trace_id", Body), maps:get(~"payload", Body)}),
     ?assertNot(maps:is_key(~"payload_hash", Body)),
-    ?assertNot(maps:is_key(~"parent_event_id", Body)).
+    ?assertNot(maps:is_key(~"parent_event_id", Body)),
+    ?assertNot(maps:is_key(~"commitment_scheme", Body)).
+
+a_commitment_scheme_is_sent_with_its_hash_test() ->
+    ?FAKE:script([{ok, 201, [], ?RECEIPT}]),
+    {ok, _} = vitnum_client:send(client(), (event())#{commitment_scheme => ~"jcs-hmac-sha256-v1"}),
+    ?assertEqual(~"jcs-hmac-sha256-v1", maps:get(~"commitment_scheme", sent_body(1))).
+
+a_commitment_scheme_without_a_hash_is_refused_test() ->
+    ?FAKE:script([]),
+    Bare = maps:remove(payload_hash, (event())#{commitment_scheme => ~"jcs-hmac-sha256-v1"}),
+    ?assertError(badarg, vitnum_client:send(client(), Bare)),
+    ?assertError(badarg, vitnum_client:send(client(), Bare#{payload => #{}})),
+    ?assertEqual([], ?FAKE:sent()).
 
 commitment_is_hmac_sha256_test() ->
     ?assertEqual(

@@ -48,7 +48,11 @@ crash report or `sys:get_status/1` prints.
 
 An event holds at most one of `payload` (a map, sent as it is) and
 `payload_hash` (64 lowercase hex digits); giving both raises `badarg`. With
-neither, only the fact that the event happened is recorded. Never put
+neither, only the fact that the event happened is recorded. With
+`payload_hash`, `commitment_scheme` names how it was made, such as
+`jcs-hmac-sha256-v1` for `commitment_of/2`, so a verifier later knows how to
+recompute it; it is bound into the event hash. Without `payload_hash` it
+raises `badarg`. Never put
 personal data in `event_id`, `kind`, `trace_id` or `parent_event_id`: they
 are hashed into the chain in the clear.
 
@@ -137,7 +141,8 @@ starts, so the host application's httpc settings do not apply. List
     trace_id => binary(),
     parent_event_id => binary(),
     payload => map(),
-    payload_hash => binary()
+    payload_hash => binary(),
+    commitment_scheme => binary()
 }.
 
 -type receipt() :: #{
@@ -522,8 +527,12 @@ spaceless(Text) -> Text.
 
 body(#{payload := _, payload_hash := _}) ->
     error(badarg);
+body(#{commitment_scheme := _} = Event) when not is_map_key(payload_hash, Event) ->
+    error(badarg);
 body(#{event_id := Id, ai_system := System, kind := Kind, occurred_at := At} = Event) ->
-    Optional = maps:with([trace_id, parent_event_id, payload, payload_hash], Event),
+    Optional = maps:with(
+        [trace_id, parent_event_id, payload, payload_hash, commitment_scheme], Event
+    ),
     Optional#{event_id => Id, ai_system => System, kind => Kind, occurred_at => rfc3339(At)}.
 
 rfc3339(At) when is_binary(At) ->

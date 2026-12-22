@@ -94,6 +94,7 @@ hashed_content_is_an_hmac_of_canonical_json_test() ->
         ~"{\"detail\":{\"a\":\"x\",\"b\":1},\"run_id\":\"r1\",\"timestamp\":1797667200123,\"type\":\"run_started\"}",
     Body = sent(),
     ?assertEqual(vitnum_client:commitment(?SECRET, Canonical), maps:get(~"payload_hash", Body)),
+    ?assertEqual(~"jcs-hmac-sha256-v1", maps:get(~"commitment_scheme", Body)),
     ?assertNot(maps:is_key(~"payload", Body)).
 
 a_commitment_key_is_read_from_the_environment_for_each_event_test() ->
@@ -132,7 +133,8 @@ full_content_sends_the_event_as_json_test() ->
             ~"detail" => #{~"tool" => ~"lookup", ~"args" => [1, ~"abc"]}
         },
         maps:get(~"payload", sent())
-    ).
+    ),
+    ?assertNot(maps:is_key(~"commitment_scheme", sent())).
 
 payload_makes_any_term_json_test() ->
     Payload = vitnum_gakudan_audit:payload(#{
