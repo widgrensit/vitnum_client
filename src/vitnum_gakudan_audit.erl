@@ -22,7 +22,8 @@ cannot be erased: never put names or customer numbers in them.
 
 - `none` (the default): only that the event happened.
 - `{hashed, Key}`: the HMAC-SHA256 under `Key` of `commitment_input/1`, the
-  event as canonical JSON. `Key` is `{env, Name}` holding at least 32 bytes in
+  event as canonical JSON, sent with `commitment_scheme`
+  `jcs-hmac-sha256-v1`. `Key` is `{env, Name}` holding at least 32 bytes in
   base64 (recommended, so the key is read for each event and kept out of the
   run's state), or a binary of at least 32 bytes. Keep the key and the events
   to show later what a hash stood for.
@@ -133,7 +134,8 @@ content({hashed, Ref}, Event) ->
     #{
         payload_hash => vitnum_client:commitment(
             commitment_key(Ref), commitment_input(sized(Event))
-        )
+        ),
+        commitment_scheme => vitnum_client:commitment_scheme()
     }.
 
 %% Bounds the work of encoding and hashing content the model may control.

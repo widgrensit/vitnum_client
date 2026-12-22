@@ -48,16 +48,22 @@ crash report or `sys:get_status/1` prints.
 
 An event holds at most one of `payload` (a map, sent as it is) and
 `payload_hash` (64 lowercase hex digits); giving both raises `badarg`. With
-neither, only the fact that the event happened is recorded. Never put
-personal data in `event_id`, `kind`, `trace_id` or `parent_event_id`: they
-are hashed into the chain in the clear.
+neither, only the fact that the event happened is recorded. With
+`payload_hash`, `commitment_scheme` names how it was made, such as
+`commitment_scheme/0` for `commitment_of/2`, so a verifier later knows how to
+recompute it; it is bound into the event hash and needs a server from
+62102fa on. `commitment_scheme` without `payload_hash` raises `badarg`; the
+server refuses a scheme that does not match `^[a-z0-9][a-z0-9.-]{0,63}$` with
+`{invalid_event, <<"commitment_scheme">>, <<"invalid_scheme">>}`. Never put personal data in `event_id`, `kind`, `trace_id`,
+`parent_event_id` or `commitment_scheme`: they are hashed into the chain in
+the clear.
 
 Requests go through the `vitnum_client` httpc profile, which the application
 starts, so the host application's httpc settings do not apply. List
 `vitnum_client` in your application's `applications`.
 """.
 
--export([new/1, send/2, commitment/2, canonical/1, commitment_of/2]).
+-export([new/1, send/2, commitment/2, canonical/1, commitment_of/2, commitment_scheme/0]).
 
 -ifdef(TEST).
 -export([answer/1, wait/1]).
@@ -137,7 +143,8 @@ starts, so the host application's httpc settings do not apply. List
     trace_id => binary(),
     parent_event_id => binary(),
     payload => map(),
-    payload_hash => binary()
+    payload_hash => binary(),
+    commitment_scheme => binary()
 }.
 
 -type receipt() :: #{
@@ -252,6 +259,11 @@ canonical(Value) ->
 -spec commitment_of(binary(), json:decode_value()) -> binary().
 commitment_of(Key, Value) ->
     commitment(Key, canonical(Value)).
+
+-doc "The `commitment_scheme` that names a `commitment_of/2` hash.".
+-spec commitment_scheme() -> binary().
+commitment_scheme() ->
+    ~"jcs-hmac-sha256-v1".
 
 jcs(Map, Depth) when is_map(Map), Depth < ?MAX_DEPTH ->
     Pairs = lists:keysort(1, [{utf16(K), K, V} || K := V <- Map]),
@@ -522,8 +534,12 @@ spaceless(Text) -> Text.
 
 body(#{payload := _, payload_hash := _}) ->
     error(badarg);
+body(#{commitment_scheme := _} = Event) when not is_map_key(payload_hash, Event) ->
+    error(badarg);
 body(#{event_id := Id, ai_system := System, kind := Kind, occurred_at := At} = Event) ->
-    Optional = maps:with([trace_id, parent_event_id, payload, payload_hash], Event),
+    Optional = maps:with(
+        [trace_id, parent_event_id, payload, payload_hash, commitment_scheme], Event
+    ),
     Optional#{event_id => Id, ai_system => System, kind => Kind, occurred_at => rfc3339(At)};
 body(_Event) ->
     error(badarg).
