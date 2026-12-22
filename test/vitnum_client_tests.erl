@@ -691,3 +691,20 @@ an_injected_http_module_keeps_only_the_error_tag_test() ->
     ?assertEqual(
         {error, {unavailable, connection, unknown}}, vitnum_client:send(client(), event())
     ).
+
+a_malformed_event_keeps_its_content_out_of_the_stacktrace_test_() ->
+    Secret = ~"never-in-a-crash-report",
+    Event = maps:remove(payload_hash, (event())#{payload => #{~"ssn" => Secret}}),
+    [
+        ?_test(begin
+            ?FAKE:script([]),
+            try vitnum_client:send(client(), maps:remove(Key, Event)) of
+                _ -> error(not_refused)
+            catch
+                error:badarg:Stack ->
+                    ?assertEqual(nomatch, binary:match(term_to_binary(Stack), Secret)),
+                    ?assertEqual([], ?FAKE:sent())
+            end
+        end)
+     || Key <- [event_id, ai_system, kind, occurred_at]
+    ].
