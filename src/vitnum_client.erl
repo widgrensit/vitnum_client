@@ -540,7 +540,9 @@ body(#{event_id := Id, ai_system := System, kind := Kind, occurred_at := At} = E
     Optional = maps:with(
         [trace_id, parent_event_id, payload, payload_hash, commitment_scheme], Event
     ),
-    Optional#{event_id => Id, ai_system => System, kind => Kind, occurred_at => rfc3339(At)}.
+    Optional#{event_id => Id, ai_system => System, kind => Kind, occurred_at => rfc3339(At)};
+body(_Event) ->
+    error(badarg).
 
 rfc3339(At) when is_binary(At) ->
     At;
