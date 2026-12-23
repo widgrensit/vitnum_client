@@ -255,47 +255,12 @@ fields(Event) ->
 send_numbered(Client, Fields, Numbering) ->
     sent(Client, maps:merge(Fields, Numbering), Fields).
 
+%% The source keeps the client in its state and hands it back from a call,
+%% so its type is lost on the way; it is the client `new/1` made.
 -doc false.
--spec client(term()) -> client().
-client(#{
-    url := Url,
-    key := Key,
-    timeout := Timeout,
-    attempts := Attempts,
-    deadline := Deadline,
-    cacerts := CaCerts,
-    http := Http
-}) when
-    is_list(Url),
-    is_integer(Timeout),
-    Timeout > 0,
-    is_integer(Attempts),
-    Attempts > 0,
-    is_integer(Deadline),
-    Deadline > 0,
-    is_atom(Http)
-->
-    #{
-        url => [C || C <- Url, is_integer(C), C >= 0, C =< 16#10FFFF],
-        key => key_ref(Key),
-        timeout => Timeout,
-        attempts => Attempts,
-        deadline => Deadline,
-        cacerts => certs(CaCerts),
-        http => Http
-    };
-client(_) ->
-    error(badarg).
-
-key_ref(Key) when is_binary(Key) -> Key;
-key_ref({env, Name}) when is_list(Name) ->
-    {env, [C || C <- Name, is_integer(C), C >= 0, C =< 16#10FFFF]};
-key_ref(_) ->
-    error(badarg).
-
-certs(system) -> system;
-certs(Certs) when is_list(Certs) -> [C || C <- Certs, is_binary(C)];
-certs(_) -> error(badarg).
+-spec client(dynamic()) -> client().
+client(Client) ->
+    Client.
 
 -doc false.
 -spec deadline(client()) -> pos_integer().

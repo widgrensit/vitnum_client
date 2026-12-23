@@ -106,11 +106,7 @@ send(Source, #{event_id := EventId, ai_system := System, kind := Kind} = Event) 
             Result = vitnum_client:send_numbered(Client, Fields, Numbering),
             Outcome = outcome(Result),
             gen_server:cast(Source, {sent, EventId, Seq, Outcome}),
-            _ =
-                case Outcome of
-                    refused -> spawn(fun() -> fill(Source, Client, System, Numbering) end);
-                    _ -> ok
-                end,
+            ok = refilled(Outcome, Source, Client, System, Numbering),
             Result;
         {error, _} = Error ->
             Error;
@@ -142,12 +138,10 @@ id(Source) ->
     | {error, {unavailable, source_closed | timeout}}.
 number(Source, Request) ->
     try gen_server:call(Source, Request, ?CALL_MS) of
-        {ok, Client, System, Id, Seq} when
-            is_binary(System), is_binary(Id), is_integer(Seq), Seq > 0
-        ->
+        {ok, Client, System, Id, Seq} when is_binary(System), is_binary(Id), is_integer(Seq) ->
             {ok, vitnum_client:client(Client), System, Id, Seq};
         {ok, Client, System, Id, Seq, Unsent} when
-            is_binary(System), is_binary(Id), is_integer(Seq), Seq > 0, is_list(Unsent)
+            is_binary(System), is_binary(Id), is_integer(Seq), is_list(Unsent)
         ->
             {ok, vitnum_client:client(Client), System, Id, Seq, [E || E <- Unsent, is_map(E)]};
         wrong_system ->
@@ -190,6 +184,12 @@ outcome({error, event_id_conflict}) ->
 outcome({error, _}) ->
     unknown.
 
+refilled(refused, Source, Client, System, Numbering) ->
+    _ = spawn(fun() -> fill(Source, Client, System, Numbering) end),
+    ok;
+refilled(_Outcome, _Source, _Client, _System, _Numbering) ->
+    ok.
+
 %% A `vitnum.refused` in place of a refused event, sent from the caller's
 %% side so that a close in the meantime cannot lose it; the source, if it
 %% still runs, sends it again should it not arrive.
@@ -208,7 +208,7 @@ init({Client, System}) ->
         next => 1,
         pending => #{},
         interval => undefined,
-        last => now_ms(),
+        last => undefined,
         unsent => #{},
         flying => #{},
         timer => undefined,
@@ -287,46 +287,34 @@ format_status(#{state := State} = Status) when is_map(State) ->
 format_status(Status) ->
     Status.
 
-%% A heartbeat is due when nothing has been numbered for one interval. One
-%% still waiting is sent again instead of taking a new number.
-beat(#{interval := Interval, last := Last, unsent := Unsent} = State) when
-    is_integer(Interval), is_integer(Last)
-->
-    case now_ms() - Last >= Interval * 1000 of
-        true when map_size(Unsent) > 0 ->
-            pumped(State#{last := now_ms()});
-        true ->
-            #{ai_system := System, id := Id} = State,
-            {Seq, State1} = take(State),
-            Event = maps:merge(
-                vitnum_client:fields(own(System, ?HEARTBEAT)), #{source => Id, source_seq => Seq}
-            ),
-            pumped(State1#{unsent := kept(Seq, Event, Unsent)});
-        false ->
-            State
-    end;
-beat(State) ->
-    State.
+%% The timer fires once nothing has been numbered for one interval. A
+%% heartbeat still waiting is sent again instead of taking a new number.
+beat(#{interval := undefined} = State) ->
+    State;
+beat(#{unsent := Unsent} = State) when map_size(Unsent) > 0 ->
+    pumped(State#{last := now_ms()});
+beat(#{ai_system := System, id := Id, unsent := Unsent} = State) ->
+    {Seq, State1} = take(State),
+    Event = maps:merge(
+        vitnum_client:fields(own(System, ?HEARTBEAT)), #{source => Id, source_seq => Seq}
+    ),
+    pumped(State1#{unsent := kept(Seq, Event, Unsent)}).
 
 learned({stored, Interval}, State) ->
     scheduled(State#{interval := interval(Interval)});
 learned(_Outcome, State) ->
     State.
 
-interval(N) when is_integer(N), N > 0 -> N;
+interval(N) when is_integer(N) -> N;
 interval(_) -> undefined.
 
 %% Sends the waiting heartbeats not already in flight, at most ?IN_FLIGHT
 %% at once, each from a process of its own.
 pumped(#{unsent := Unsent, flying := Flying, client := Client} = State) ->
     Busy = maps:values(Flying),
-    Room =
-        case ?IN_FLIGHT - map_size(Flying) of
-            Free when Free > 0 -> Free;
-            _Full -> 0
-        end,
     Due = lists:sublist(
-        [E || Seq := E <- maps:iterator(Unsent, ordered), not lists:member(Seq, Busy)], Room
+        [E || Seq := E <- maps:iterator(Unsent, ordered), not lists:member(Seq, Busy)],
+        ?IN_FLIGHT - map_size(Flying)
     ),
     Self = self(),
     Started = maps:from_list([
@@ -384,19 +372,14 @@ held(EventId, Seq, Pending) ->
     ),
     (maps:remove(Oldest, Pending))#{EventId => Seq}.
 
-scheduled(#{interval := undefined, timer := Timer} = State) ->
-    cancel(Timer),
-    State#{timer := undefined};
-scheduled(#{interval := Interval, last := Last, timer := Timer} = State) when
-    is_integer(Interval), is_integer(Last)
-->
-    cancel(Timer),
-    Wait =
-        case Last + Interval * 1000 - now_ms() of
-            Left when Left > 0 -> Left;
-            _Due -> 0
-        end,
-    State#{timer := erlang:send_after(Wait, self(), beat)}.
+scheduled(#{timer := Timer} = State) ->
+    ok = cancel(Timer),
+    State#{timer := timer(State)}.
+
+timer(#{interval := Interval, last := Last}) when is_integer(Interval), is_integer(Last) ->
+    erlang:send_after(Last + Interval * 1000, self(), beat, [{abs, true}]);
+timer(_State) ->
+    undefined.
 
 cancel(undefined) ->
     ok;

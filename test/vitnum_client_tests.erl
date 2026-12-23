@@ -751,6 +751,8 @@ a_receipt_carries_the_heartbeat_interval_test_() ->
     end,
     [
         ?_assertMatch({ok, #{heartbeat_interval := 60}}, Receipt(60)),
+        ?_assertMatch({ok, #{heartbeat_interval := 1}}, Receipt(1)),
+        ?_assertMatch({ok, #{heartbeat_interval := 86400}}, Receipt(86400)),
         ?_assertMatch({ok, #{heartbeat_interval := null}}, Receipt(null)),
         ?_assertEqual({error, {unavailable, malformed_receipt}}, Receipt(0)),
         ?_assertEqual({error, {unavailable, malformed_receipt}}, Receipt(86401)),

@@ -433,3 +433,38 @@ an_event_of_exactly_1_mib_is_sent_test() ->
         {error, {invalid_event, too_large}},
         vitnum_gakudan_audit:record(state(#{content => {hashed, ?SECRET}}), Over)
     ).
+
+a_source_takes_the_place_of_the_transport_test_() ->
+    Opts = #{ai_system => ~"claims", source => claims_source},
+    [
+        ?_assertMatch(
+            {ok, #{client := claims_source, ai_system := ~"claims"}},
+            vitnum_gakudan_audit:init(Opts)
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, url}}, vitnum_gakudan_audit:init(Opts#{url => ~"https://v"})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, http}}, vitnum_gakudan_audit:init(Opts#{http => ?FAKE})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, source}}, vitnum_gakudan_audit:init(Opts#{source => undefined})
+        ),
+        ?_assertEqual(
+            {error, {invalid_option, source}}, vitnum_gakudan_audit:init(Opts#{source => ~"x"})
+        )
+    ].
+
+a_source_that_is_not_running_is_closed_test() ->
+    {ok, Sink} = vitnum_gakudan_audit:init(#{ai_system => ~"claims", source => no_such_source}),
+    ?assertEqual({error, {unavailable, source_closed}}, vitnum_gakudan_audit:record(Sink, event())).
+
+a_source_for_another_system_is_refused_test() ->
+    {ok, Client} = vitnum_client:new(#{url => ~"https://v", key => ?KEY, http => ?FAKE}),
+    {ok, Source} = vitnum_client_source:start_link(#{client => Client, ai_system => ~"other"}),
+    unlink(Source),
+    true = register(other_source, Source),
+    {ok, Sink} = vitnum_gakudan_audit:init(#{ai_system => ~"claims", source => other_source}),
+    Recorded = vitnum_gakudan_audit:record(Sink, event()),
+    exit(Source, kill),
+    ?assertEqual({error, {invalid_option, source}}, Recorded).

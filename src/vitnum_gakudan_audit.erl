@@ -111,8 +111,7 @@ record(#{client := Client, ai_system := System, content := Content} = State, Eve
                 {ok, Receipt} -> kept(State, Receipt);
                 {error, _} = Error -> Error
             catch
-                error:badarg when is_atom(Client) -> {error, {invalid_option, source}};
-                exit:_ when is_atom(Client) -> {error, {unavailable, source_closed}}
+                error:badarg when is_atom(Client) -> {error, {invalid_option, source}}
             end
     catch
         throw:{invalid_event, _} = Invalid -> {error, Invalid};
