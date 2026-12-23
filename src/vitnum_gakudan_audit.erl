@@ -36,9 +36,13 @@ counts it) is not sent and gives `{error, {invalid_event, too_large}}`.
 `source` names a numbered source (`m:vitnum_client_source`) started for
 `ai_system` in your own supervision tree; each event is then numbered, so
 the server can tell an event the sink lost from one that never happened.
-A source for another AI system, or one that is not running, fails the
-event with `{error, {invalid_option, source}}` or
-`{error, {unavailable, source_closed}}`.
+The source's client then sends, so the sink takes none of `url`, `key`,
+`timeout`, `attempts`, `deadline`, `cacerts` or `http`, and a send takes
+at most a second for the source to answer and the source client's
+`deadline`. A source for another AI system, one that is not running and
+one that does not answer fail the event with
+`{error, {invalid_option, source}}`, `{error, {unavailable, source_closed}}`
+and `{error, {unavailable, timeout}}`.
 
 `receipt_file` appends each receipt as a JSON line, to keep receipts outside
 the Vitnum database. A new file is created readable by its owner only; rotate
@@ -55,6 +59,7 @@ in a run's config: gakudan keeps the run config and the sink's state.
 -define(BYTES, ~"$bytes").
 -define(MIN_KEY, 32).
 -define(MAX_CONTENT, 1048576).
+-define(TRANSPORT, [url, key, timeout, attempts, deadline, cacerts, http]).
 
 -export([init/1, record/2, payload/1, commitment_input/1]).
 
@@ -67,10 +72,15 @@ in a run's config: gakudan keeps the run config and the sink's state.
 }.
 
 -spec init(map()) -> {ok, state()} | {error, term()}.
+init(#{source := Name} = Opts) when is_atom(Name), Name =/= undefined ->
+    case maps:keys(maps:with(?TRANSPORT, Opts)) of
+        [] -> settings(Name, Opts);
+        [Option | _] -> {error, {invalid_option, Option}}
+    end;
+init(#{source := _}) ->
+    {error, {invalid_option, source}};
 init(Opts) ->
-    case
-        vitnum_client:new(maps:with([url, key, timeout, attempts, deadline, cacerts, http], Opts))
-    of
+    case vitnum_client:new(maps:with(?TRANSPORT, Opts)) of
         {ok, Client} -> settings(Client, Opts);
         {error, _} = Error -> Error
     end.
@@ -80,8 +90,7 @@ settings(Client, Opts) ->
         {ok, System} ?= ai_system(maps:get(ai_system, Opts, undefined)),
         {ok, Content} ?= content(maps:get(content, Opts, none)),
         {ok, File} ?= receipt_file(maps:get(receipt_file, Opts, undefined)),
-        {ok, Target} ?= source(maps:get(source, Opts, undefined), Client),
-        {ok, #{client => Target, ai_system => System, content => Content, receipt_file => File}}
+        {ok, #{client => Client, ai_system => System, content => Content, receipt_file => File}}
     end.
 
 -spec record(state(), map()) -> ok | {error, term()}.
@@ -102,7 +111,8 @@ record(#{client := Client, ai_system := System, content := Content} = State, Eve
                 {ok, Receipt} -> kept(State, Receipt);
                 {error, _} = Error -> Error
             catch
-                error:badarg when is_atom(Client) -> {error, {invalid_option, source}}
+                error:badarg when is_atom(Client) -> {error, {invalid_option, source}};
+                exit:_ when is_atom(Client) -> {error, {unavailable, source_closed}}
             end
     catch
         throw:{invalid_event, _} = Invalid -> {error, Invalid};
@@ -235,10 +245,6 @@ ai_system(System) when is_binary(System), byte_size(System) > 0, byte_size(Syste
     {ok, System};
 ai_system(_) ->
     {error, {invalid_option, ai_system}}.
-
-source(undefined, Client) -> {ok, Client};
-source(Name, _Client) when is_atom(Name) -> {ok, Name};
-source(_, _Client) -> {error, {invalid_option, source}}.
 
 content(none) ->
     {ok, none};

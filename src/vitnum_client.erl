@@ -70,7 +70,7 @@ source's own and raises `badarg`. A 409 for anything but a reused
 """.
 
 -export([new/1, send/2, close/1, commitment/2, canonical/1, commitment_of/2, commitment_scheme/0]).
--export([send_numbered/3, deadline/1, own_kind/1, client/1]).
+-export([fields/1, send_numbered/3, deadline/1, own_kind/1, client/1]).
 
 -ifdef(TEST).
 -export([answer/1, wait/1]).
@@ -240,10 +240,20 @@ close(Source) ->
     vitnum_client_source:close(Source).
 
 -doc false.
--spec send_numbered(client(), event(), #{source := binary(), source_seq := pos_integer()}) ->
+-spec fields(event()) -> map().
+fields(Event) ->
+    Fields = body(Event),
+    try json:encode(Fields) of
+        _ -> Fields
+    catch
+        error:_ -> error(badarg)
+    end.
+
+-doc false.
+-spec send_numbered(client(), map(), #{source => binary(), source_seq => pos_integer()}) ->
     {ok, receipt()} | {error, error()}.
-send_numbered(Client, Event, Numbering) ->
-    sent(Client, maps:merge(body(Event), Numbering), Event).
+send_numbered(Client, Fields, Numbering) ->
+    sent(Client, maps:merge(Fields, Numbering), Fields).
 
 -doc false.
 -spec client(term()) -> client().
