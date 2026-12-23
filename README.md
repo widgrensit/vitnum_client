@@ -39,6 +39,31 @@ copy of the content in any of them. When the server cannot be reached, the
 error is `{unavailable, Reason}` or `{unavailable, Reason, Cause}`, with the
 same `Reason` names as those clients.
 
+## Number what you send
+
+A receipt proves an event arrived; it cannot show one that never did. A
+numbered source can. Start one for each AI system in your own supervision
+tree, and send through it:
+
+```erlang
+Children = [vitnum_client_source:child_spec(#{
+    client => Client, ai_system => ~"claims-triage", name => claims_source
+})],
+...
+{ok, Receipt} = vitnum_client:send(claims_source, Event),
+```
+
+The source makes a random id when it starts and gives each event the next
+number. Sending the same `event_id` again after `{unavailable, _}` keeps its
+number, so the server stores it once. A number whose event the server refused
+is sent as a `vitnum.heartbeat` instead, so a refusal is not a gap. When the
+AI system has a heartbeat interval, which every receipt carries, a quiet
+source sends a `vitnum.heartbeat` once per interval. `vitnum_client:close/1`,
+or the supervisor stopping it, sends `vitnum.source_closed` last; a crashed
+source sends none, and the server reports it silent. Kinds starting
+`vitnum.` belong to the source and raise `badarg`. It needs a Vitnum server
+with numbered sources and heartbeats (ADR 0003).
+
 ## Record gakudan runs
 
 ```erlang
@@ -54,7 +79,8 @@ same `Reason` names as those clients.
 `content` is `none` by default: only that each event happened leaves the
 agent. `{hashed, Key}` sends an HMAC of `vitnum_gakudan_audit:commitment_input/1`
 under a key of at least 32 bytes (in the environment as base64); `full` sends
-the event itself. Event ids are random. Run ids are sent in the clear, so keep
+the event itself. `source => Name` sends through a numbered source of the
+same AI system, started by your application. Event ids are random. Run ids are sent in the clear, so keep
 names and customer numbers out of them. Pass keys as `{env, Name}`, never as
 literals in a run's config, since gakudan keeps the run config.
 

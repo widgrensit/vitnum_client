@@ -33,6 +33,13 @@ cannot be erased: never put names or customer numbers in them.
 With `hashed` or `full`, an event larger than 1 MiB (as `erlang:external_size/1`
 counts it) is not sent and gives `{error, {invalid_event, too_large}}`.
 
+`source` names a numbered source (`m:vitnum_client_source`) started for
+`ai_system` in your own supervision tree; each event is then numbered, so
+the server can tell an event the sink lost from one that never happened.
+A source for another AI system, or one that is not running, fails the
+event with `{error, {invalid_option, source}}` or
+`{error, {unavailable, source_closed}}`.
+
 `receipt_file` appends each receipt as a JSON line, to keep receipts outside
 the Vitnum database. A new file is created readable by its owner only; rotate
 it like any log.
@@ -53,7 +60,7 @@ in a run's config: gakudan keeps the run config and the sink's state.
 
 -type content() :: none | full | {hashed, binary() | {env, string()}}.
 -type state() :: #{
-    client := vitnum_client:client(),
+    client := vitnum_client:client() | atom(),
     ai_system := binary(),
     content := content(),
     receipt_file := file:filename_all() | undefined
@@ -73,7 +80,8 @@ settings(Client, Opts) ->
         {ok, System} ?= ai_system(maps:get(ai_system, Opts, undefined)),
         {ok, Content} ?= content(maps:get(content, Opts, none)),
         {ok, File} ?= receipt_file(maps:get(receipt_file, Opts, undefined)),
-        {ok, #{client => Client, ai_system => System, content => Content, receipt_file => File}}
+        {ok, Target} ?= source(maps:get(source, Opts, undefined), Client),
+        {ok, #{client => Target, ai_system => System, content => Content, receipt_file => File}}
     end.
 
 -spec record(state(), map()) -> ok | {error, term()}.
@@ -90,9 +98,11 @@ record(#{client := Client, ai_system := System, content := Content} = State, Eve
         maps:merge(Base, content(Content, Event))
     of
         Body ->
-            case vitnum_client:send(Client, Body) of
+            try vitnum_client:send(Client, Body) of
                 {ok, Receipt} -> kept(State, Receipt);
                 {error, _} = Error -> Error
+            catch
+                error:badarg when is_atom(Client) -> {error, {invalid_option, source}}
             end
     catch
         throw:{invalid_event, _} = Invalid -> {error, Invalid};
@@ -225,6 +235,10 @@ ai_system(System) when is_binary(System), byte_size(System) > 0, byte_size(Syste
     {ok, System};
 ai_system(_) ->
     {error, {invalid_option, ai_system}}.
+
+source(undefined, Client) -> {ok, Client};
+source(Name, _Client) when is_atom(Name) -> {ok, Name};
+source(_, _Client) -> {error, {invalid_option, source}}.
 
 content(none) ->
     {ok, none};
