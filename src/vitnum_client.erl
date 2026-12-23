@@ -61,9 +61,16 @@ the clear.
 Requests go through the `vitnum_client` httpc profile, which the application
 starts, so the host application's httpc settings do not apply. List
 `vitnum_client` in your application's `applications`.
+
+To let the server tell a lost event from one that never happened, send
+through a numbered source (`m:vitnum_client_source`): `send/2` and
+`close/1` take one in place of a client. A kind starting `vitnum.` is the
+source's own and raises `badarg`. A 409 for anything but a reused
+`event_id` is `{refused, 409, Code}`, such as `source_closed`.
 """.
 
--export([new/1, send/2, commitment/2, canonical/1, commitment_of/2, commitment_scheme/0]).
+-export([new/1, send/2, close/1, commitment/2, canonical/1, commitment_of/2, commitment_scheme/0]).
+-export([fields/1, send_numbered/3, deadline/1, own_kind/1, client/1]).
 
 -ifdef(TEST).
 -export([answer/1, wait/1]).
@@ -152,7 +159,8 @@ starts, so the host application's httpc settings do not apply. List
     sequence_num := non_neg_integer(),
     event_hash := binary(),
     stream => binary(),
-    content_mode => binary()
+    content_mode => binary(),
+    heartbeat_interval => pos_integer() | null
 }.
 
 -type error() ::
@@ -173,7 +181,8 @@ starts, so the host application's httpc settings do not apply. List
     | tls
     | config
     | malformed_receipt
-    | key_unavailable.
+    | key_unavailable
+    | source_closed.
 
 -doc """
 Make a client.
@@ -207,21 +216,72 @@ new(Opts) when is_map(Opts) ->
     end.
 
 -doc """
-Send one event. Returns its receipt, the same one for a retry of a stored
-event.
+Send one event, with a client or through a numbered source
+(`m:vitnum_client_source`). Returns its receipt, the same one for a retry
+of a stored event, but for its `heartbeat_interval`, which is the AI
+system's now.
 """.
--spec send(client(), event()) -> {ok, receipt()} | {error, error()}.
-send(#{url := Url, key := Ref, deadline := Deadline} = Client, Event) ->
+-spec send(client() | vitnum_client_source:source(), event()) ->
+    {ok, receipt()} | {error, error()}.
+send(Source, Event) when is_pid(Source); is_atom(Source) ->
+    vitnum_client_source:send(Source, Event);
+send(Client, #{kind := Kind} = Event) ->
+    ok = own_kind(Kind),
+    sent(Client, body(Event), Event);
+send(_Client, _Event) ->
+    error(badarg).
+
+-doc """
+Close a numbered source: it sends `vitnum.source_closed` with its last
+number and stops. `ok` once the server has stored the close.
+""".
+-spec close(vitnum_client_source:source()) -> ok | {error, error()}.
+close(Source) ->
+    vitnum_client_source:close(Source).
+
+-doc false.
+-spec fields(event()) -> map().
+fields(Event) ->
+    Fields = body(Event),
+    try json:encode(Fields) of
+        _ -> Fields
+    catch
+        error:_ -> error(badarg)
+    end.
+
+-doc false.
+-spec send_numbered(client(), map(), #{source => binary(), source_seq => pos_integer()}) ->
+    {ok, receipt()} | {error, error()}.
+send_numbered(Client, Fields, Numbering) ->
+    sent(Client, maps:merge(Fields, Numbering), Fields).
+
+%% The source keeps the client in its state and hands it back from a call,
+%% so its type is lost on the way; it is the client `new/1` made.
+-doc false.
+-spec client(dynamic()) -> client().
+client(Client) ->
+    Client.
+
+-doc false.
+-spec deadline(client()) -> pos_integer().
+deadline(#{deadline := Deadline}) -> Deadline.
+
+-doc false.
+-spec own_kind(term()) -> ok.
+own_kind(<<"vitnum.", _/binary>>) -> error(badarg);
+own_kind(_Kind) -> ok.
+
+sent(#{url := Url, key := Ref, deadline := Deadline} = Client, Fields, Event) ->
     try bearer(Ref) of
         Key ->
-            Body = iolist_to_binary(json:encode(body(Event))),
+            Body = iolist_to_binary(json:encode(Fields)),
             Headers = [
                 {"authorization", "Bearer " ++ binary_to_list(Key)},
                 {"content-type", "application/json"},
                 {"user-agent", user_agent()}
             ],
             Until = erlang:monotonic_time(millisecond) + Deadline,
-            sent(attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1), Event)
+            matched(attempt(Client, Url ++ "/v1/events", Headers, Body, Until, 1), Event)
     catch
         throw:{invalid_option, key} -> {error, {unavailable, key_unavailable}}
     end.
@@ -378,8 +438,11 @@ answer({ok, Status, _Headers, Body}) when Status =:= 200; Status =:= 201 ->
     receipt(decoded(Body));
 answer({ok, 401, _Headers, _Body}) ->
     {error, unauthorized};
-answer({ok, 409, _Headers, _Body}) ->
-    {error, event_id_conflict};
+answer({ok, 409, _Headers, Body}) ->
+    case code(decoded(Body)) of
+        Code when Code =:= ~"event_id_conflict"; Code =:= ~"unknown" -> {error, event_id_conflict};
+        Code -> {error, {refused, 409, Code}}
+    end;
 answer({ok, 400, _Headers, Body}) ->
     case decoded(Body) of
         #{~"error" := ~"invalid_event", ~"field" := Field, ~"code" := Code} when
@@ -409,9 +472,9 @@ answer({error, Cause}) ->
 
 %% A receipt for another event, from a faulty server or a cache, is no proof
 %% that this event was stored.
-sent({ok, #{event_id := Id}} = Ok, #{event_id := Id}) -> Ok;
-sent({ok, _Other}, _Event) -> {error, {unavailable, malformed_receipt}};
-sent(Error, _Event) -> Error.
+matched({ok, #{event_id := Id}} = Ok, #{event_id := Id}) -> Ok;
+matched({ok, _Other}, _Event) -> {error, {unavailable, malformed_receipt}};
+matched(Error, _Event) -> Error.
 
 %% A caller's own HTTP module may put the request, and so the key, in its
 %% errors: keep only the tag.
@@ -468,15 +531,24 @@ receipt(#{~"event_id" := Id, ~"sequence_num" := Seq, ~"event_hash" := Hash} = Bo
     is_binary(Id), is_integer(Seq), Seq >= 0, byte_size(Hash) =:= 64
 ->
     Found = [{Key, maps:get(Name, Body, null)} || {Name, Key} <- ?LABELS],
-    case hex(Hash) andalso lists:all(fun({_, V}) -> V =:= null orelse label(V) end, Found) of
+    Interval = maps:get(~"heartbeat_interval", Body, null),
+    case
+        hex(Hash) andalso lists:all(fun({_, V}) -> V =:= null orelse label(V) end, Found) andalso
+            interval(Interval)
+    of
         true ->
             Labels = #{Key => V || {Key, V} <- Found, V =/= null},
-            {ok, Labels#{event_id => Id, sequence_num => Seq, event_hash => Hash}};
+            Beat = #{heartbeat_interval => Interval || is_map_key(~"heartbeat_interval", Body)},
+            {ok,
+                maps:merge(Labels, Beat#{event_id => Id, sequence_num => Seq, event_hash => Hash})};
         false ->
             {error, {unavailable, malformed_receipt}}
     end;
 receipt(_Other) ->
     {error, {unavailable, malformed_receipt}}.
+
+interval(null) -> true;
+interval(N) -> is_integer(N) andalso N >= 1 andalso N =< 86400.
 
 hex(Hash) ->
     lists:all(

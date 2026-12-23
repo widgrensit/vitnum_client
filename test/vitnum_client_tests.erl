@@ -724,3 +724,37 @@ a_malformed_event_keeps_its_content_out_of_the_stacktrace_test_() ->
         end)
      || Key <- [event_id, ai_system, kind, occurred_at]
     ].
+
+a_conflict_names_its_code_test_() ->
+    Answer = fun(Body) -> vitnum_client:answer({ok, 409, [], Body}) end,
+    [
+        ?_assertEqual({error, event_id_conflict}, Answer(~"{\"error\":\"event_id_conflict\"}")),
+        ?_assertEqual({error, event_id_conflict}, Answer(~"")),
+        ?_assertEqual(
+            {error, {refused, 409, ~"source_closed"}}, Answer(~"{\"error\":\"source_closed\"}")
+        ),
+        ?_assertEqual(
+            {error, {refused, 409, ~"source_seq_conflict"}},
+            Answer(~"{\"error\":\"source_seq_conflict\"}")
+        )
+    ].
+
+a_receipt_carries_the_heartbeat_interval_test_() ->
+    Receipt = fun(Interval) ->
+        Body = #{
+            ~"event_id" => ~"e",
+            ~"sequence_num" => 1,
+            ~"event_hash" => binary:copy(~"ab", 32),
+            ~"heartbeat_interval" => Interval
+        },
+        vitnum_client:answer({ok, 201, [], iolist_to_binary(json:encode(Body))})
+    end,
+    [
+        ?_assertMatch({ok, #{heartbeat_interval := 60}}, Receipt(60)),
+        ?_assertMatch({ok, #{heartbeat_interval := 1}}, Receipt(1)),
+        ?_assertMatch({ok, #{heartbeat_interval := 86400}}, Receipt(86400)),
+        ?_assertMatch({ok, #{heartbeat_interval := null}}, Receipt(null)),
+        ?_assertEqual({error, {unavailable, malformed_receipt}}, Receipt(0)),
+        ?_assertEqual({error, {unavailable, malformed_receipt}}, Receipt(86401)),
+        ?_assertEqual({error, {unavailable, malformed_receipt}}, Receipt(~"60"))
+    ].

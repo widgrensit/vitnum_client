@@ -33,6 +33,17 @@ cannot be erased: never put names or customer numbers in them.
 With `hashed` or `full`, an event larger than 1 MiB (as `erlang:external_size/1`
 counts it) is not sent and gives `{error, {invalid_event, too_large}}`.
 
+`source` names a numbered source (`m:vitnum_client_source`) started for
+`ai_system` in your own supervision tree; each event is then numbered, so
+the server can tell an event the sink lost from one that never happened.
+The source's client then sends, so the sink takes none of `url`, `key`,
+`timeout`, `attempts`, `deadline`, `cacerts` or `http`, and a send takes
+at most a second for the source to answer and the source client's
+`deadline`. A source for another AI system, one that is not running and
+one that does not answer fail the event with
+`{error, {invalid_option, source}}`, `{error, {unavailable, source_closed}}`
+and `{error, {unavailable, timeout}}`.
+
 `receipt_file` appends each receipt as a JSON line, to keep receipts outside
 the Vitnum database. A new file is created readable by its owner only; rotate
 it like any log.
@@ -48,22 +59,28 @@ in a run's config: gakudan keeps the run config and the sink's state.
 -define(BYTES, ~"$bytes").
 -define(MIN_KEY, 32).
 -define(MAX_CONTENT, 1048576).
+-define(TRANSPORT, [url, key, timeout, attempts, deadline, cacerts, http]).
 
 -export([init/1, record/2, payload/1, commitment_input/1]).
 
 -type content() :: none | full | {hashed, binary() | {env, string()}}.
 -type state() :: #{
-    client := vitnum_client:client(),
+    client := vitnum_client:client() | atom(),
     ai_system := binary(),
     content := content(),
     receipt_file := file:filename_all() | undefined
 }.
 
 -spec init(map()) -> {ok, state()} | {error, term()}.
+init(#{source := Name} = Opts) when is_atom(Name), Name =/= undefined ->
+    case maps:keys(maps:with(?TRANSPORT, Opts)) of
+        [] -> settings(Name, Opts);
+        [Option | _] -> {error, {invalid_option, Option}}
+    end;
+init(#{source := _}) ->
+    {error, {invalid_option, source}};
 init(Opts) ->
-    case
-        vitnum_client:new(maps:with([url, key, timeout, attempts, deadline, cacerts, http], Opts))
-    of
+    case vitnum_client:new(maps:with(?TRANSPORT, Opts)) of
         {ok, Client} -> settings(Client, Opts);
         {error, _} = Error -> Error
     end.
@@ -90,9 +107,11 @@ record(#{client := Client, ai_system := System, content := Content} = State, Eve
         maps:merge(Base, content(Content, Event))
     of
         Body ->
-            case vitnum_client:send(Client, Body) of
+            try vitnum_client:send(Client, Body) of
                 {ok, Receipt} -> kept(State, Receipt);
                 {error, _} = Error -> Error
+            catch
+                error:badarg when is_atom(Client) -> {error, {invalid_option, source}}
             end
     catch
         throw:{invalid_event, _} = Invalid -> {error, Invalid};
