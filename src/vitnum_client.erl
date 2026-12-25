@@ -78,6 +78,7 @@ source's own and raises `badarg`. A 409 for anything but a reused
 
 -export_type([client/0, event/0, receipt/0, error/0, reason/0, answer/0]).
 
+-doc "What a transport's `post/4` returns: `{ok, Status, Headers, Body}` or `{error, Reason}`.".
 -type answer() ::
     {ok, pos_integer(), [{string(), string()}], binary()} | {error, term()}.
 
@@ -132,6 +133,7 @@ source's own and raises `badarg`. A 409 for anything but a reused
 
 -type key() :: binary() | {env, string()}.
 
+-doc "A client, made by `new/1`.".
 -opaque client() :: #{
     url := string(),
     key := key(),
@@ -142,6 +144,7 @@ source's own and raises `badarg`. A 409 for anything but a reused
     http := module()
 }.
 
+-doc "One event to send. `payload`, `payload_hash` and `commitment_scheme` are described in the module doc.".
 -type event() :: #{
     event_id := binary(),
     ai_system := binary(),
@@ -154,6 +157,7 @@ source's own and raises `badarg`. A 409 for anything but a reused
     commitment_scheme => binary()
 }.
 
+-doc "The server's receipt for a stored event.".
 -type receipt() :: #{
     event_id := binary(),
     sequence_num := non_neg_integer(),
@@ -163,6 +167,7 @@ source's own and raises `badarg`. A 409 for anything but a reused
     heartbeat_interval => pos_integer() | null
 }.
 
+-doc "Why a send did not store the event.".
 -type error() ::
     unauthorized
     | event_id_conflict
@@ -171,6 +176,7 @@ source's own and raises `badarg`. A 409 for anything but a reused
     | {unavailable, reason()}
     | {unavailable, reason(), Cause :: term()}.
 
+-doc "Why an event cannot be stored for now, by the name every Vitnum client uses.".
 -type reason() ::
     status_429
     | status_502
@@ -290,6 +296,11 @@ sent(#{url := Url, key := Ref, deadline := Deadline} = Client, Fields, Event) ->
 The HMAC-SHA256 of `Content` under `Key`, as `payload_hash` wants it. `Key`
 must be at least 32 bytes and kept by you, so that a short or guessable
 content cannot be confirmed by hashing guesses.
+
+```erlang
+1> vitnum_client:commitment(binary:copy(~"k", 32), ~"hello").
+<<"b77dedb81d7deb352f617552af07a682c4267366ef53870025bc48b701c8a76d">>
+```
 """.
 -spec commitment(binary(), iodata()) -> binary().
 commitment(Key, Content) when is_binary(Key), byte_size(Key) >= ?MIN_KEY ->
@@ -310,6 +321,11 @@ linear in the size of `Value`; cap what you pass.
 
 Commitments made before 0.2.0 used a different encoding: check those with
 0.1.0's `vitnum_gakudan_audit:commitment_input/1`.
+
+```erlang
+1> vitnum_client:canonical(#{~"b" => [1, 2.0, null], ~"a" => ~"x"}).
+<<"{\"a\":\"x\",\"b\":[1,2,null]}">>
+```
 """.
 -spec canonical(json:decode_value()) -> binary().
 canonical(Value) ->
@@ -320,7 +336,14 @@ canonical(Value) ->
 commitment_of(Key, Value) ->
     commitment(Key, canonical(Value)).
 
--doc "The `commitment_scheme` that names a `commitment_of/2` hash.".
+-doc """
+The `commitment_scheme` that names a `commitment_of/2` hash.
+
+```erlang
+1> vitnum_client:commitment_scheme().
+<<"jcs-hmac-sha256-v1">>
+```
+""".
 -spec commitment_scheme() -> binary().
 commitment_scheme() ->
     ~"jcs-hmac-sha256-v1".
