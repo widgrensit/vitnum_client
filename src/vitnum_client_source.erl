@@ -61,6 +61,7 @@ as `redacted`.
 -define(CLOSED, ~"vitnum.source_closed").
 -define(REFUSED, ~"vitnum.refused").
 
+-doc "A running source, by pid or by its registered `name`.".
 -type source() :: pid() | atom().
 
 -doc """

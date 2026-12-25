@@ -63,6 +63,7 @@ in a run's config: gakudan keeps the run config and the sink's state.
 
 -export([init/1, record/2, payload/1, commitment_input/1]).
 
+-doc "The `content` option: what of each event leaves the agent.".
 -type content() :: none | full | {hashed, binary() | {env, string()}}.
 -type state() :: #{
     client := vitnum_client:client() | atom(),
@@ -71,6 +72,7 @@ in a run's config: gakudan keeps the run config and the sink's state.
     receipt_file := file:filename_all() | undefined
 }.
 
+-doc false.
 -spec init(map()) -> {ok, state()} | {error, term()}.
 init(#{source := Name} = Opts) when is_atom(Name), Name =/= undefined ->
     case maps:keys(maps:with(?TRANSPORT, Opts)) of
@@ -93,6 +95,7 @@ settings(Client, Opts) ->
         {ok, #{client => Client, ai_system => System, content => Content, receipt_file => File}}
     end.
 
+-doc false.
 -spec record(state(), map()) -> ok | {error, term()}.
 record(#{client := Client, ai_system := System, content := Content} = State, Event) ->
     #{type := Type, run_id := RunId, timestamp := Millis} = Event,
