@@ -30,6 +30,7 @@ source_test_() ->
         fun a_waiting_event_is_sent_again_on_retry/1,
         fun at_most_64_are_in_flight/1,
         fun waiting_heartbeats_are_capped/1,
+        fun a_waiting_heartbeat_kept_again_drops_none/1,
         fun numbers_awaiting_a_retry_are_capped/1,
         fun a_shutdown_with_a_reason_closes/1,
         fun a_linked_crash_stops_the_source/1,
@@ -324,12 +325,13 @@ only_a_4xx_answer_is_refused(#{source := Source}) ->
             ~"key" => {401, #{}},
             ~"taken" => {409, #{~"error" => ~"event_id_conflict"}},
             ~"down" => {500, #{}},
-            ~"edge" => {499, #{}}
+            ~"edge" => {499, #{}},
+            ~"moved" => {302, #{}}
         })
     ),
     _ = [
         vitnum_client:send(Source, event(Id))
-     || Id <- [~"seq", ~"key", ~"taken", ~"down", ~"edge"]
+     || Id <- [~"seq", ~"key", ~"taken", ~"down", ~"edge", ~"moved"]
     ],
     _ = wait_for(fun() -> length(refused_numbers()) >= 3 end),
     timer:sleep(200),
@@ -399,6 +401,15 @@ waiting_heartbeats_are_capped(#{source := Source}) ->
         ?_assertEqual(1000, map_size(Unsent)),
         ?_assertNot(is_map_key(1, Unsent)),
         ?_assert(is_map_key(1001, Unsent))
+    ].
+
+a_waiting_heartbeat_kept_again_drops_none(#{source := Source}) ->
+    _ = [gen_server:cast(Source, {filled, waiting(N), unknown}) || N <- lists:seq(1, 1000)],
+    gen_server:cast(Source, {filled, waiting(500), unknown}),
+    #{unsent := Unsent} = state(Source),
+    [
+        ?_assertEqual(1000, map_size(Unsent)),
+        ?_assert(is_map_key(1, Unsent))
     ].
 
 numbers_awaiting_a_retry_are_capped(#{source := Source}) ->
