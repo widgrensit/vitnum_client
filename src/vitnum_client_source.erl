@@ -174,7 +174,7 @@ outcome({ok, Receipt}) ->
     {stored, maps:get(heartbeat_interval, Receipt, undefined)};
 outcome({error, {refused, 409, ~"source_seq_conflict"}}) ->
     unknown;
-outcome({error, {refused, Status, _}}) when Status < 500 ->
+outcome({error, {refused, Status, _}}) when Status >= 400, Status < 500 ->
     refused;
 outcome({error, {invalid_event, _, _}}) ->
     refused;
@@ -337,8 +337,9 @@ retried(#{unsent := Unsent, retry := undefined} = State) when map_size(Unsent) >
 retried(State) ->
     State.
 
-%% At most ?UNSENT heartbeats wait; past that the lowest is given up.
-kept(Seq, Event, Unsent) when map_size(Unsent) < ?UNSENT ->
+%% At most ?UNSENT heartbeats wait; past that the lowest is given up. One
+%% already waiting is kept in place and costs no other its place.
+kept(Seq, Event, Unsent) when is_map_key(Seq, Unsent); map_size(Unsent) < ?UNSENT ->
     Unsent#{Seq => Event};
 kept(Seq, Event, Unsent) ->
     (maps:remove(lists:min(maps:keys(Unsent)), Unsent))#{Seq => Event}.
